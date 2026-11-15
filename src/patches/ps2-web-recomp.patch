@@ -242,10 +242,10 @@ index 0000000..6b586b7
 +}
 diff --git a/host/graphics_ui.cpp b/host/graphics_ui.cpp
 new file mode 100644
-index 0000000..6be675f
+index 0000000..5916457
 --- /dev/null
 +++ b/host/graphics_ui.cpp
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,214 @@
 +#include "graphics_ui.hpp"
 +
 +#include "ps2/system.hpp"
@@ -317,8 +317,8 @@ index 0000000..6be675f
 +        g.api = api ? ps2::Api::vulkan : ps2::Api::d3d12;
 +        changed = true;
 +    }
-+    // The native renderer (experimental) is chosen when the game starts.
-+    const char *const renderers[] = {"Accurate (emulated GS)", "Native (experimental)"};
++    // The renderer is chosen when the game starts.
++    const char *const renderers[] = {"PS2-accurate (emulated GS)", "Native"};
 +    int renderer = g.native_renderer ? 1 : 0;
 +    if (ImGui::Combo(in_game ? "Renderer (after restart)" : "Renderer", &renderer, renderers, 2)) {
 +        g.native_renderer = renderer == 1;
@@ -345,8 +345,8 @@ index 0000000..6be675f
 +        if (g.resolution == lines) choice = count;
 +        labels[count++] = direct[i];
 +    }
-+    // The native renderer's size is taken when the game starts; the accurate one changes while playing.
-+    if (ImGui::Combo(in_game && g.native_renderer ? "Internal resolution (after restart)" : "Internal resolution", &choice, labels, count)) {
++    // Both renderers change size while playing (from the next frame).
++    if (ImGui::Combo("Internal resolution", &choice, labels, count)) {
 +        if (choice < first) g.scale = choice + 1, g.resolution = 0;
 +        else g.resolution = ps2::kResolutions[choice - first];
 +        changed = true;
@@ -386,6 +386,8 @@ index 0000000..6be675f
 +                                   g.frame_rate, current);
 +            ImGui::PopStyleColor();
 +        }
++        changed |= ImGui::Checkbox("Smooth textures", &g.smooth_textures);
++        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mipmaps and 16x anisotropic filtering: floors and walls don't shimmer or blur at an angle.");
 +    }
 +    changed |= ImGui::Checkbox("Vsync", &g.vsync);
 +    int aspect = g.widescreen ? 1 : 0;
@@ -2053,10 +2055,10 @@ index 45ff208..3f6b54b 100644
  inline constexpr std::uint32_t kMaxDepth = 192;
 diff --git a/runtime/include/ps2/graphics.hpp b/runtime/include/ps2/graphics.hpp
 new file mode 100644
-index 0000000..ef5366b
+index 0000000..07ae629
 --- /dev/null
 +++ b/runtime/include/ps2/graphics.hpp
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,64 @@
 +#pragma once
 +
 +#include <functional>
@@ -2083,12 +2085,15 @@ index 0000000..ef5366b
 +    float camera_distance = 1000.0f;  // 400..2000, from the player
 +    float camera_speed = 1.0f;        // 0.25..3
 +    bool camera_invert_x = false, camera_invert_y = false;
-+    // The renderer: the GS emulated on the GPU (accurate, the default), or the game's drawing as native GPU
-+    // draws (experimental; taken when the game starts).
-+    bool native_renderer = false;
++    // The renderer: the game's drawing as native GPU draws (the default), or the GS emulated on the GPU
++    // (PS2-accurate). Taken when the game starts.
++    bool native_renderer = true;
 +    // Frame rate (native renderer), pictures per second: 60, the game's own, or more with in-between pictures
 +    // (frame interpolation; the game still runs at 60). Offered: the display's refresh rates.
 +    int frame_rate = 60;
++    // Smooth textures (native renderer): mipmaps and 16x anisotropic filtering for the game's filtered 3D
++    // textures, so they don't shimmer or blur at an angle. Off: sampled as the PS2 does.
++    bool smooth_textures = true;
 +};
 +
 +// Missing keys keep their defaults and values out of range are clamped.
@@ -2783,10 +2788,10 @@ index 34fe4f2..5368b1e 100644
      static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
 diff --git a/runtime/src/graphics.cpp b/runtime/src/graphics.cpp
 new file mode 100644
-index 0000000..0452765
+index 0000000..47dd3b9
 --- /dev/null
 +++ b/runtime/src/graphics.cpp
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,179 @@
 +#include "ps2/graphics.hpp"
 +
 +#include <algorithm>
@@ -2810,7 +2815,7 @@ index 0000000..0452765
 +                             "sharpen",     "sharpen_strength", "bloom",    "bloom_strength", "brightness", "contrast",  "saturation",
 +                             "gamma",       "deband",      "crt",           "crt_scanlines", "crt_curvature", "vignette", "vignette_strength",
 +                             "grain",       "grain_strength", "camera",      "camera_distance", "camera_speed", "camera_invert_x",
-+                             "camera_invert_y", "renderer",    "resolution",  "frame_rate"};
++                             "camera_invert_y", "renderer",    "resolution",  "frame_rate", "smooth_textures"};
 +
 +bool is_graphics_key(const std::string &k) {
 +    return std::find_if(std::begin(kKeys), std::end(kKeys), [&](const char *g) { return k == g; }) != std::end(kKeys);
@@ -2870,7 +2875,8 @@ index 0000000..0452765
 +    number("camera_speed", g.camera_speed, 0.25f, 3.0f);
 +    flag("camera_invert_x", g.camera_invert_x);
 +    flag("camera_invert_y", g.camera_invert_y);
-+    if (const std::string *s = text("renderer")) g.native_renderer = *s == "native";
++    if (const std::string *s = text("renderer")) g.native_renderer = *s != "accurate";
++    flag("smooth_textures", g.smooth_textures);
 +    if (const std::string *s = text("frame_rate")) g.frame_rate = std::clamp(std::atoi(s->c_str()), 60, 1000);
 +    if (const std::string *s = text("resolution")) {
 +        const int lines = std::atoi(s->c_str());
@@ -2903,7 +2909,7 @@ index 0000000..0452765
 +        << "\ngrain=" << b(g.grain) << "\ngrain_strength=" << g.grain_strength << "\ncamera=" << (g.third_person ? "third_person" : "original")
 +        << "\ncamera_distance=" << g.camera_distance << "\ncamera_speed=" << g.camera_speed << "\ncamera_invert_x=" << b(g.camera_invert_x)
 +        << "\ncamera_invert_y=" << b(g.camera_invert_y) << "\nrenderer=" << (g.native_renderer ? "native" : "accurate")
-+        << "\nresolution=" << g.resolution << "\nframe_rate=" << g.frame_rate << "\n";
++        << "\nresolution=" << g.resolution << "\nframe_rate=" << g.frame_rate << "\nsmooth_textures=" << b(g.smooth_textures) << "\n";
 +    std::ofstream(ini, std::ios::binary) << out.str();
 +}
 +
@@ -2966,7 +2972,7 @@ index 0000000..0452765
 +
 +}
 diff --git a/runtime/src/gs/gif.cpp b/runtime/src/gs/gif.cpp
-index b5e54c8..547b58f 100644
+index b5e54c8..21de1ea 100644
 --- a/runtime/src/gs/gif.cpp
 +++ b/runtime/src/gs/gif.cpp
 @@ -7,6 +7,7 @@
@@ -2977,81 +2983,7 @@ index b5e54c8..547b58f 100644
  #include <cstring>
  #include <vector>
  
-@@ -85,6 +86,73 @@ struct GsSink {
-     void image(const std::uint8_t *data, std::uint32_t qwords) { gs::write_image(data, qwords); }
- };
- 
-+// What gs::write_packed and gs::write do with the registers a vertex takes its values from (gif::vertices).
-+struct VertexSink {
-+    PacketRegs &r;
-+    std::vector<PacketVertex> &out;
-+    void vertex(std::uint64_t value, bool fog_in_value, bool z24) {
-+        PacketVertex v;
-+        v.x = static_cast<std::uint32_t>(value) & 0xFFFFu;
-+        v.y = static_cast<std::uint32_t>(value >> 16) & 0xFFFFu;
-+        v.z = z24 ? static_cast<std::uint32_t>(value >> 32) & 0xFFFFFFu : static_cast<std::uint32_t>(value >> 32);
-+        v.known = r.known & (kKnownRgbaq | kKnownSt | kKnownUv);
-+        if (fog_in_value) {
-+            v.f = static_cast<std::uint8_t>(value >> 56);
-+            v.known |= kKnownFog;
-+        } else if (r.known & kKnownFog) {
-+            v.f = static_cast<std::uint8_t>(r.fog >> 56);
-+            v.known |= kKnownFog;
-+        }
-+        v.rgbaq = r.rgbaq, v.st = r.st, v.uv = r.uv;
-+        out.push_back(v);
-+    }
-+    void write(std::uint32_t reg, std::uint64_t value) {
-+        switch (reg) {
-+        case 0x01: r.rgbaq = value, r.known |= kKnownRgbaq; break;
-+        case 0x02: r.st = value, r.known |= kKnownSt; break;
-+        case 0x03: r.uv = value, r.known |= kKnownUv; break;
-+        case 0x04: case 0x0C: vertex(value, true, true); break;
-+        case 0x05: case 0x0D: vertex(value, false, false); break;
-+        case 0x0A: r.fog = value, r.known |= kKnownFog; break;
-+        default: break;
-+        }
-+    }
-+    void tag(const Path &, const Reg128 &) { r.q = 1.0f; }
-+    void packed(std::uint32_t reg, const Reg128 &q) {
-+        switch (reg) {
-+        case 0x1: {
-+            std::uint32_t qbits;
-+            std::memcpy(&qbits, &r.q, 4);
-+            write(0x01, (q.w[0] & 0xFFu) | ((q.w[1] & 0xFFu) << 8) | ((q.w[2] & 0xFFu) << 16) | ((q.w[3] & 0xFFu) << 24) | (static_cast<std::uint64_t>(qbits) << 32));
-+            break;
-+        }
-+        case 0x2:
-+            write(0x02, q.d[0]);
-+            std::memcpy(&r.q, &q.w[2], 4);
-+            break;
-+        case 0x3: write(0x03, (q.w[0] & 0x3FFFu) | ((q.w[1] & 0x3FFFu) << 16)); break;
-+        case 0x4:
-+            write(((q.d[1] >> 47) & 1u) ? 0x0C : 0x04, (q.w[0] & 0xFFFFu) | (static_cast<std::uint64_t>(q.w[1] & 0xFFFFu) << 16) |
-+                                                          (static_cast<std::uint64_t>((q.w[2] >> 4) & 0xFFFFFFu) << 32) | (static_cast<std::uint64_t>((q.w[3] >> 4) & 0xFFu) << 56));
-+            break;
-+        case 0x5:
-+            write(((q.d[1] >> 47) & 1u) ? 0x0D : 0x05, (q.w[0] & 0xFFFFu) | (static_cast<std::uint64_t>(q.w[1] & 0xFFFFu) << 16) | (static_cast<std::uint64_t>(q.w[2]) << 32));
-+            break;
-+        case 0xA: write(0x0A, static_cast<std::uint64_t>((q.w[3] >> 4) & 0xFFu) << 56); break;
-+        case 0xC:
-+            write(0x0C, (q.w[0] & 0xFFFFu) | (static_cast<std::uint64_t>(q.w[1] & 0xFFFFu) << 16) | (static_cast<std::uint64_t>((q.w[2] >> 4) & 0xFFFFFFu) << 32) |
-+                            (static_cast<std::uint64_t>((q.w[3] >> 4) & 0xFFu) << 56));
-+            break;
-+        case 0xD: write(0x0D, (q.w[0] & 0xFFFFu) | (static_cast<std::uint64_t>(q.w[1] & 0xFFFFu) << 16) | (static_cast<std::uint64_t>(q.w[2]) << 32)); break;
-+        case 0xE: write(static_cast<std::uint32_t>(q.d[1] & 0xFFu), q.d[0]); break;
-+        case 0xF: break;
-+        default: write(reg, q.d[0]); break;
-+        }
-+    }
-+    void reglist(std::uint32_t reg, std::uint64_t value) { write(reg, value); }
-+    void image(const std::uint8_t *, std::uint32_t) {}
-+};
-+
- void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
-     std::uint32_t i = 0;
-     while (i < qwc) {
-@@ -168,7 +236,7 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
+@@ -168,7 +169,7 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
          render(path, data, qwc);
          return;
      }
@@ -3060,7 +2992,7 @@ index b5e54c8..547b58f 100644
      gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, qwc * 16);
  }
  
-@@ -240,8 +308,13 @@ void render_reset() {
+@@ -240,8 +241,13 @@ void render_reset() {
  }
  
  void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
@@ -3074,21 +3006,8 @@ index b5e54c8..547b58f 100644
  }
  
  void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
-@@ -271,6 +344,12 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
- 
- void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc); }
- 
-+void vertices(const std::uint8_t *data, std::uint32_t qwc, PacketRegs &regs, std::vector<PacketVertex> &out) {
-+    Path p;
-+    VertexSink sink{regs, out};
-+    walk(p, data, qwc, sink);
-+}
-+
- bool busy(int path) { return g_paths[path].active; }
- 
- void stats() {
 diff --git a/runtime/src/gs/gif.hpp b/runtime/src/gs/gif.hpp
-index 6ef5e1a..cd198b7 100644
+index 6ef5e1a..f290650 100644
 --- a/runtime/src/gs/gif.hpp
 +++ b/runtime/src/gs/gif.hpp
 @@ -1,6 +1,7 @@
@@ -3099,7 +3018,7 @@ index 6ef5e1a..cd198b7 100644
  
  namespace ps2::state {
  class Stream;
-@@ -12,9 +13,29 @@ void state(ps2::state::Stream &s);
+@@ -12,6 +13,10 @@ void state(ps2::state::Stream &s);
  
  void reset();
  void stats();
@@ -3110,25 +3029,6 @@ index 6ef5e1a..cd198b7 100644
  void transfer(int path, const std::uint8_t *data, std::uint32_t qwc);
  void render(int path, const std::uint8_t *data, std::uint32_t qwc);
  void render_reset();
-+// Frame interpolation: the vertices a PATH1 packet makes the GS take (each XYZ write), with what that
-+// packet, or one before it through the same regs, set of the registers a vertex takes its values from.
-+// Values not set since regs began stay unknown (the GS's own, from before, apply).
-+struct PacketVertex {
-+    std::uint32_t x = 0, y = 0, z = 0;
-+    std::uint8_t f = 0;
-+    std::uint8_t known = 0;  // kKnownRgbaq, kKnownSt, kKnownUv, kKnownFog: which of these it carries
-+    std::uint64_t rgbaq = 0, st = 0, uv = 0;
-+};
-+inline constexpr std::uint8_t kKnownRgbaq = 1, kKnownSt = 2, kKnownUv = 4, kKnownFog = 8;
-+struct PacketRegs {
-+    std::uint64_t rgbaq = 0, st = 0, uv = 0, fog = 0;
-+    float q = 1.0f;
-+    std::uint8_t known = 0;  // as PacketVertex::known (kKnownFog: the FOG register)
-+};
-+void vertices(const std::uint8_t *data, std::uint32_t qwc, PacketRegs &regs, std::vector<PacketVertex> &out);
- void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc);
- bool busy(int path);
- std::uint32_t read(std::uint32_t a);
 diff --git a/runtime/src/gs/gpu/effects.wgsl b/runtime/src/gs/gpu/effects.wgsl
 new file mode 100644
 index 0000000..83339ad
@@ -3375,7 +3275,7 @@ index 0000000..83339ad
 +    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 +}
 diff --git a/runtime/src/gs/gpu/gpu.cpp b/runtime/src/gs/gpu/gpu.cpp
-index 5a13c3e..fe427de 100644
+index 5a13c3e..c4a500b 100644
 --- a/runtime/src/gs/gpu/gpu.cpp
 +++ b/runtime/src/gs/gpu/gpu.cpp
 @@ -1,4 +1,6 @@
@@ -3440,7 +3340,7 @@ index 5a13c3e..fe427de 100644
  
  std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
  
-@@ -824,6 +849,88 @@ void rebuild_group() {
+@@ -824,6 +849,116 @@ void rebuild_group() {
      g_group = wgpuDeviceCreateBindGroup(g_device, &d);
  }
  
@@ -3526,10 +3426,38 @@ index 5a13c3e..fe427de 100644
 +    return true;
 +}
 +
++// The presentation buffer's fields hold at least this many words (the native renderer's picture got
++// bigger while playing): it is made again, and so are the groups that bind it. True when it was.
++bool fit_fields(std::uint32_t words) {
++    if (words <= g_field_words) return false;
++    wait_idle();
++    g_field_words = words;
++    for (WGPUBuffer *b : {&g_scratch, &g_readback})
++        if (*b) {
++            wgpuBufferRelease(*b);
++            *b = nullptr;
++        }
++    g_scratch = make_buffer((static_cast<std::uint64_t>(g_copy_words) + 2ull * g_field_words) * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
++    g_readback = make_buffer(static_cast<std::uint64_t>(std::max(g_copy_words, g_field_words)) * 4, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
++    if (g_group) rebuild_group();
++    rebuild_blit_group();
++    g_have_previous = false;
++    return true;
++}
++
++// The native renderer's picture of this display fits the presentation buffer (before its fields' places are
++// taken: making it again moves the second).
++void fit_native(const DisplaySource &src) {
++    if (!native::enabled()) return;
++    std::uint32_t w = 0, h = 0;
++    native::output_size(src.width, src.height, w, h);
++    fit_fields(w * h);
++}
++
  void ensure_capacity() {
      bool changed = false;
      const std::uint64_t data_bytes = std::max<std::uint64_t>(g_arena.size() * 4, 16);
-@@ -911,6 +1018,229 @@ void profile_submit() {
+@@ -911,6 +1046,229 @@ void profile_submit() {
      g_clut_loads = 0;
  }
  
@@ -3759,7 +3687,7 @@ index 5a13c3e..fe427de 100644
  // Browsers copy writes above about 1 MiB through a slower path, so large uploads go in pieces.
  void submit(WGPUTextureView present_view = nullptr) {
      if (g_commands.empty() && !present_view) return;
-@@ -962,26 +1292,7 @@ void submit(WGPUTextureView present_view = nullptr) {
+@@ -962,26 +1320,7 @@ void submit(WGPUTextureView present_view = nullptr) {
          wgpuCommandEncoderResolveQuerySet(enc, g_queries, 0, 2, g_query_resolve, 0);
          wgpuCommandEncoderCopyBufferToBuffer(enc, g_query_resolve, 0, g_query_read, 0, 16);
      }
@@ -3787,7 +3715,7 @@ index 5a13c3e..fe427de 100644
      WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
      wgpuQueueSubmit(g_queue, 1, &cmd);
      wgpuCommandBufferRelease(cmd);
-@@ -1163,35 +1474,98 @@ void attrs(std::uint32_t *rec, int n, const Vertex &v, bool fst, const Vertex *c
+@@ -1163,35 +1502,98 @@ void attrs(std::uint32_t *rec, int n, const Vertex &v, bool fst, const Vertex *c
  }
  
  Mode mode() { return g_mode; }
@@ -3908,7 +3836,7 @@ index 5a13c3e..fe427de 100644
      if (!adapter) {
          std::fprintf(stderr, "[gpu] no adapter\n");
          return false;
-@@ -1199,6 +1573,7 @@ bool init(Mode m) {
+@@ -1199,6 +1601,7 @@ bool init(Mode m) {
      WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
      if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
          std::fprintf(stderr, "[gpu] %.*s (%.*s)\n", static_cast<int>(info.device.length), info.device.data, static_cast<int>(info.description.length), info.description.data);
@@ -3916,7 +3844,7 @@ index 5a13c3e..fe427de 100644
          wgpuAdapterInfoFreeMembers(info);
      }
      WGPULimits supported = WGPU_LIMITS_INIT;
-@@ -1208,12 +1583,16 @@ bool init(Mode m) {
+@@ -1208,12 +1611,16 @@ bool init(Mode m) {
      limits.maxBufferSize = supported.maxBufferSize;
      WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
      dd.requiredLimits = &limits;
@@ -3938,7 +3866,7 @@ index 5a13c3e..fe427de 100644
      dd.uncapturedErrorCallbackInfo.callback = on_error;
      bool device_done = false;
      WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-@@ -1240,24 +1619,24 @@ bool init(Mode m) {
+@@ -1240,24 +1647,24 @@ bool init(Mode m) {
              g_profile_to = z;
          }
      }
@@ -3972,7 +3900,7 @@ index 5a13c3e..fe427de 100644
      if (g_timestamps) {
          WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
          qd.type = WGPUQueryType_Timestamp;
-@@ -1287,26 +1666,11 @@ bool init(Mode m) {
+@@ -1287,26 +1694,11 @@ bool init(Mode m) {
      pld.bindGroupLayoutCount = 1;
      pld.bindGroupLayouts = &g_layout;
      g_pipeline_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
@@ -3998,13 +3926,13 @@ index 5a13c3e..fe427de 100644
 -    wgpuShaderModuleRelease(module);
 +    if (!create_scaled(scale)) return false;
 +    add_graphics_listener([](const Graphics &before, const Graphics &now) {
-+        // The native renderer's size is taken when the game starts.
++        // The native renderer changes its own size (native::rescale).
 +        if (!native::enabled() && whole_scale(before) != whole_scale(now)) g_wanted_scale = static_cast<std::uint32_t>(whole_scale(now));
 +    });
      ensure_capacity();
      g_mode = m;
      return true;
-@@ -1679,6 +2043,18 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
+@@ -1679,6 +2071,18 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
      wait_idle();
  }
  
@@ -4023,7 +3951,7 @@ index 5a13c3e..fe427de 100644
  void stats() {
      if (g_mode == Mode::off) return;
      std::fprintf(stderr, "[gpu] %llu submits, dispatches:", static_cast<unsigned long long>(g_submits));
-@@ -1698,6 +2074,186 @@ void configure_surface() {
+@@ -1698,6 +2102,186 @@ void configure_surface() {
      wgpuSurfaceConfigure(g_surface, &config);
  }
  
@@ -4210,7 +4138,7 @@ index 5a13c3e..fe427de 100644
  bool attach_surface(const SurfaceTarget &target) {
      if (g_mode != Mode::primary || !g_device) return false;
      WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-@@ -1709,7 +2265,12 @@ bool attach_surface(const SurfaceTarget &target) {
+@@ -1709,7 +2293,12 @@ bool attach_surface(const SurfaceTarget &target) {
      WGPUSurfaceSourceXlibWindow xlib = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
      WGPUSurfaceSourceWaylandSurface wayland = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
      WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
@@ -4224,7 +4152,7 @@ index 5a13c3e..fe427de 100644
          metal.layer = target.surface;
          sd.nextInChain = &metal.chain;
      } else if (target.kind == SurfaceTarget::X11) {
-@@ -1738,10 +2299,15 @@ bool attach_surface(const SurfaceTarget &target) {
+@@ -1738,10 +2327,15 @@ bool attach_surface(const SurfaceTarget &target) {
              g_surface_format = caps.formats[i];
              break;
          }
@@ -4244,7 +4172,7 @@ index 5a13c3e..fe427de 100644
      wgpuSurfaceCapabilitiesFreeMembers(caps);
      g_surface_width = target.width;
      g_surface_height = target.height;
-@@ -1783,19 +2349,10 @@ bool attach_surface(const SurfaceTarget &target) {
+@@ -1783,19 +2377,10 @@ bool attach_surface(const SurfaceTarget &target) {
      wgpuShaderModuleRelease(module);
      wgpuPipelineLayoutRelease(pipeline_layout);
      g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
@@ -4268,7 +4196,7 @@ index 5a13c3e..fe427de 100644
      return g_blit != nullptr;
  }
  
-@@ -1804,23 +2361,132 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
+@@ -1804,23 +2389,134 @@ void resize_surface(std::uint32_t width, std::uint32_t height) {
      g_surface_width = width;
      g_surface_height = height;
      configure_surface();
@@ -4280,9 +4208,10 @@ index 5a13c3e..fe427de 100644
 +// is on, else from the emulated GS memory (the kDisplay pass).
 +void queue_display(const DisplaySource &src, std::uint32_t param, std::uint32_t base) {
 +    if (native::enabled()) {
-+        // The GS emulation's queued work (still running beside the native renderer) shares the presentation
++        // The GS emulation's queued work (uploads, and draws for PS2_NATIVE_CHECK) shares the presentation
 +        // buffer: it goes first, so nothing of it lands over the picture after the native display writes it.
 +        submit();
++        fit_native(src);
 +        native::display(src, g_scratch, base);
 +    }
 +    else g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
@@ -4377,6 +4306,7 @@ index 5a13c3e..fe427de 100644
 +        set_graphics(g);
 +    }
      flush_all();
++    fit_native(src);
      const std::uint32_t current = field_base(g_field), previous = field_base(g_field + 1);
      static const bool weave_off = std::getenv("PS2_NO_DEINTERLACE") != nullptr;
      const bool blend = src.halved && g_have_previous && g_last_width == src.width && g_last_height == src.height && !weave_off;
@@ -4403,7 +4333,7 @@ index 5a13c3e..fe427de 100644
      ++g_field;
      g_have_previous = true;
      g_last_width = src.width;
-@@ -1833,8 +2499,27 @@ bool present(const DisplaySource &src) {
+@@ -1833,8 +2529,27 @@ bool present(const DisplaySource &src) {
          configure_surface();
          return true;
      }
@@ -4431,7 +4361,7 @@ index 5a13c3e..fe427de 100644
  #ifndef __EMSCRIPTEN__
      wgpuSurfacePresent(g_surface);
  #endif
-@@ -1843,6 +2528,18 @@ bool present(const DisplaySource &src) {
+@@ -1843,6 +2558,18 @@ bool present(const DisplaySource &src) {
      return true;
  }
  
@@ -4450,7 +4380,7 @@ index 5a13c3e..fe427de 100644
  double busy_ms() {
      if (!g_measured) return 0.0;
      return static_cast<double>(g_measured_ns) / static_cast<double>(g_measured) * static_cast<double>(g_total_passes) / 1e6;
-@@ -1886,7 +2583,9 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+@@ -1886,7 +2613,9 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
      for (Copy &c : g_copies)
          if (!c.busy) slot = &c;
      if (slot) {
@@ -4461,7 +4391,7 @@ index 5a13c3e..fe427de 100644
          if (slot->size < bytes) {
              if (slot->buffer) wgpuBufferRelease(slot->buffer);
              slot->size = bytes;
-@@ -1894,7 +2593,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+@@ -1894,7 +2623,7 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
          }
          flush_all();
          const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});
@@ -4470,7 +4400,7 @@ index 5a13c3e..fe427de 100644
          submit();
          WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
          wgpuCommandEncoderCopyBufferToBuffer(enc, g_scratch, 0, slot->buffer, 0, bytes);
-@@ -1904,8 +2603,8 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+@@ -1904,8 +2633,8 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
          wgpuCommandEncoderRelease(enc);
          slot->busy = true;
          slot->order = ++g_copy_order;
@@ -4481,7 +4411,7 @@ index 5a13c3e..fe427de 100644
          WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
          cb.mode = WGPUCallbackMode_AllowProcessEvents;
          cb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void *copy, void *) {
-@@ -1922,13 +2621,38 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
+@@ -1922,13 +2651,38 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
  bool display(const DisplaySource &src, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
      flush_all();
      const std::uint32_t param = push_params({src.fbp, src.fbw, src.psm, src.dbx, src.dby, src.width, src.height, src.halved ? 1u : 0u});
@@ -4646,7 +4576,7 @@ index ac7b52e..8c910f3 100644
          case 0x01u {
              let l32 = Loc(l.word, 0u, 0xFFFFFFFFu);
 diff --git a/runtime/src/gs/gs.cpp b/runtime/src/gs/gs.cpp
-index a9c2be0..1d2ceef 100644
+index a9c2be0..d0a4a26 100644
 --- a/runtime/src/gs/gs.cpp
 +++ b/runtime/src/gs/gs.cpp
 @@ -3,9 +3,11 @@
@@ -4685,7 +4615,24 @@ index a9c2be0..1d2ceef 100644
  State g_state;
  std::uint32_t g_setup_generation = 0;
  
-@@ -62,61 +70,6 @@ struct Transfer {
+@@ -43,9 +51,16 @@ std::uint64_t g_primitives = 0;
+ #ifdef PS2_GPU
+ bool gpu_on() { return gpu::mode() != gpu::Mode::off; }
+ bool cpu_raster() { return gpu::mode() != gpu::Mode::primary; }
++// With the native renderer on, the GS emulation follows uploads and palette loads only (so save states hold
++// the GS memory's textures) and draws nothing; it still draws for PS2_NATIVE_CHECK, which compares with it.
++bool gpu_draws() {
++    static const bool check = std::getenv("PS2_NATIVE_CHECK") != nullptr;
++    return gpu_on() && (!native::enabled() || check);
++}
+ #else
+ constexpr bool gpu_on() { return false; }
+ constexpr bool cpu_raster() { return true; }
++constexpr bool gpu_draws() { return false; }
+ #endif
+ 
+ bool trace_display() {
+@@ -62,61 +77,6 @@ struct Transfer {
      std::uint32_t pending_bits = 0, pending = 0;
  } g_transfer;
  
@@ -4747,7 +4694,7 @@ index a9c2be0..1d2ceef 100644
  std::uint32_t wrap(std::uint32_t a) { return a & (kMemorySize - 1); }
  
  template <typename T>
-@@ -129,10 +82,7 @@ T get(std::uint32_t a) {
+@@ -129,10 +89,7 @@ T get(std::uint32_t a) {
  template <typename T>
  void put(std::uint32_t a, T v) { std::memcpy(g_memory + wrap(a), &v, sizeof v); }
  
@@ -4759,7 +4706,7 @@ index a9c2be0..1d2ceef 100644
  
  void raise(std::uint32_t bit) {
      g_csr |= bit;
-@@ -251,6 +201,7 @@ std::size_t g_carried = 0;
+@@ -251,6 +208,7 @@ std::size_t g_carried = 0;
  void feed_image(const std::uint8_t *data, std::size_t bytes) {
  #ifdef PS2_GPU
      if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
@@ -4767,7 +4714,7 @@ index a9c2be0..1d2ceef 100644
  #endif
      if (!cpu_raster()) return;
      if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
-@@ -312,8 +263,10 @@ void load_clut(std::uint64_t tex0) {
+@@ -312,8 +270,10 @@ void load_clut(std::uint64_t tex0) {
      const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
      const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
      const std::uint32_t csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
@@ -4778,7 +4725,7 @@ index a9c2be0..1d2ceef 100644
  #endif
      if (!cpu_raster()) return;
      const bool eight = psm == PSMT8 || psm == PSMT8H;
-@@ -350,93 +303,31 @@ std::uint8_t *memory() { return g_memory; }
+@@ -350,93 +310,31 @@ std::uint8_t *memory() { return g_memory; }
  
  void swizzle_tables(std::vector<std::uint32_t> &out) {
      out.clear();
@@ -4883,7 +4830,7 @@ index a9c2be0..1d2ceef 100644
      built = true;
  #ifdef PS2_GPU
      const char *backend = std::getenv("PS2_GS");
-@@ -487,6 +378,7 @@ namespace capture {
+@@ -487,6 +385,7 @@ namespace capture {
  struct Batch {
      bool open = false;
      std::uint64_t prim = 0, frame = 0, zbuf = 0, tex0 = 0, tex1 = 0, clamp = 0, alpha = 0, test = 0;
@@ -4891,7 +4838,7 @@ index a9c2be0..1d2ceef 100644
      int ctx = 0;
      std::uint64_t first = 0, count = 0;
      float x0 = 0, y0 = 0, x1 = 0, y1 = 0, u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-@@ -529,7 +421,7 @@ bool active() {
+@@ -529,7 +428,7 @@ bool active() {
              g_done = true;
              return false;
          }
@@ -4900,7 +4847,7 @@ index a9c2be0..1d2ceef 100644
      }
      return true;
  }
-@@ -566,11 +458,14 @@ void flush() {
+@@ -566,11 +465,14 @@ void flush() {
      Batch &b = g_batch;
      if (!b.open) return;
      b.open = false;
@@ -4917,7 +4864,7 @@ index a9c2be0..1d2ceef 100644
      if (g_every) dump_target(b.frame, g_target_rows, "after draw");
  }
  
-@@ -590,7 +485,8 @@ void prim(const State &s, int needed) {
+@@ -590,7 +492,8 @@ void prim(const State &s, int needed) {
      Batch &b = g_batch;
      switch_target(x.frame);
      if (!b.open || b.prim != (prim & 0x7FFu) || b.ctx != c || b.frame != x.frame || b.zbuf != x.zbuf || b.tex0 != x.tex0 || b.tex1 != x.tex1 ||
@@ -4927,7 +4874,7 @@ index a9c2be0..1d2ceef 100644
          flush();
          b = Batch{};
          b.open = true;
-@@ -603,6 +499,13 @@ void prim(const State &s, int needed) {
+@@ -603,6 +506,13 @@ void prim(const State &s, int needed) {
          b.clamp = x.clamp;
          b.alpha = x.alpha;
          b.test = x.test;
@@ -4941,7 +4888,7 @@ index a9c2be0..1d2ceef 100644
          b.first = g_primitives;
          b.x0 = b.y0 = b.u0 = b.v0 = 1e30f;
          b.x1 = b.y1 = b.u1 = b.v1 = -1e30f;
-@@ -642,6 +545,19 @@ void transfer(const State &s, std::uint64_t dir) {
+@@ -642,6 +552,19 @@ void transfer(const State &s, std::uint64_t dir) {
      }
  }
  
@@ -4961,7 +4908,7 @@ index a9c2be0..1d2ceef 100644
  void vblank() {
      if (g_done) return;
      const bool was = g_log != nullptr;
-@@ -660,31 +576,145 @@ void vblank() {
+@@ -660,31 +583,145 @@ void vblank() {
  
  }
  
@@ -5076,14 +5023,14 @@ index a9c2be0..1d2ceef 100644
 +        if (cpu_raster()) raster::draw(s, v, needed);
  #ifdef PS2_GPU
 -        if (gpu_on()) gpu::draw(s, s.queue, needed);
-+        if (gpu_on()) gpu::draw(s, v, needed);
++        if (gpu_draws()) gpu::draw(s, v, needed);
 +        // Narrowed ones are not as VU1 kicked them: frame interpolation leaves them as they are.
 +        if (native::enabled()) native::draw(s, v, needed, v == s.queue ? g_origin : nullptr);
  #endif
 +        for (int i = 0; i < g_band_count; ++i) {
 +            if (cpu_raster()) raster::draw(s, g_band_copies[i], 2);
 +#ifdef PS2_GPU
-+            if (gpu_on()) gpu::draw(s, g_band_copies[i], 2);
++            if (gpu_draws()) gpu::draw(s, g_band_copies[i], 2);
 +            if (native::enabled()) native::draw(s, g_band_copies[i], 2);
 +#endif
 +        }
@@ -5109,7 +5056,7 @@ index a9c2be0..1d2ceef 100644
          s.count = 2;
          break;
      default:
-@@ -693,9 +723,11 @@ void kick(bool draw) {
+@@ -693,9 +730,11 @@ void kick(bool draw) {
      }
  }
  
@@ -5121,7 +5068,7 @@ index a9c2be0..1d2ceef 100644
      Vertex &v = s.queue[s.count++];
      v.x = x;
      v.y = y;
-@@ -714,6 +746,14 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
+@@ -714,6 +753,14 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
      kick(draw);
  }
  
@@ -5136,7 +5083,7 @@ index a9c2be0..1d2ceef 100644
  void write(std::uint32_t reg, std::uint64_t value) {
      State &s = g_state;
      ++g_writes[reg & 127u];
-@@ -793,6 +833,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
+@@ -793,6 +840,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
  #ifdef PS2_GPU
          if (gpu_on()) {
              if ((value & 3u) == 0) gpu::image_begin(s);
@@ -5144,7 +5091,7 @@ index a9c2be0..1d2ceef 100644
              else if ((value & 3u) == 2) gpu::local_copy(s);
              else if ((value & 3u) == 1 && !cpu_raster()) download_source(s);
          }
-@@ -885,6 +926,7 @@ void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(da
+@@ -885,6 +933,7 @@ void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(da
  std::atomic<std::uint32_t> g_downloads{0};
  
  void read_image(std::uint8_t *data, std::uint32_t qwords) {
@@ -5152,7 +5099,7 @@ index a9c2be0..1d2ceef 100644
      if (!queue::active()) {
          render_read_image(data, qwords);
          return;
-@@ -1032,7 +1074,10 @@ void vblank(bool start) {
+@@ -1032,7 +1081,10 @@ void vblank(bool start) {
          raise(8);
          if (queue::active()) queue::post(queue::kVblank, 0, 0, nullptr, 0);
  #ifdef PS2_GPU
@@ -5164,7 +5111,7 @@ index a9c2be0..1d2ceef 100644
  #endif
      }
  }
-@@ -1058,6 +1103,14 @@ void resize_window(std::uint32_t width, std::uint32_t height) {
+@@ -1058,6 +1110,14 @@ void resize_window(std::uint32_t width, std::uint32_t height) {
  #endif
  }
  
@@ -5179,7 +5126,7 @@ index a9c2be0..1d2ceef 100644
  double gpu_busy_ms() {
  #ifdef PS2_GPU
      return gpu::busy_ms();
-@@ -1078,6 +1131,102 @@ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0],
+@@ -1078,6 +1138,102 @@ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0],
  
  bool present() { return present(display_regs()); }
  
@@ -5282,7 +5229,7 @@ index a9c2be0..1d2ceef 100644
  bool present(const DisplayRegs &r) {
  #ifdef PS2_GPU
      if (!gpu::has_surface()) return false;
-@@ -1089,6 +1238,14 @@ bool present(const DisplayRegs &r) {
+@@ -1089,6 +1245,14 @@ bool present(const DisplayRegs &r) {
      if (!width || !height || width > 2048 || height > 2048) return true;
      const gpu::DisplaySource src{(static_cast<std::uint32_t>(fb) & 0x1FFu) * 32, static_cast<std::uint32_t>(fb >> 9) & 0x3Fu, static_cast<std::uint32_t>(fb >> 15) & 0x1Fu,
                                   static_cast<std::uint32_t>(fb >> 32) & 0x7FFu, static_cast<std::uint32_t>(fb >> 43) & 0x7FFu, width, height, (r.smode2 & 3u) == 3u};
@@ -5297,7 +5244,7 @@ index a9c2be0..1d2ceef 100644
      return gpu::present(src);
  #else
      return false;
-@@ -1213,6 +1370,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
+@@ -1213,6 +1377,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
          case queue::kVblank:
  #ifdef PS2_GPU
              if (gpu_on()) gpu::flush();
@@ -5305,7 +5252,21 @@ index a9c2be0..1d2ceef 100644
  #endif
              break;
          case queue::kPresent: {
-@@ -1344,6 +1502,7 @@ void render_state(ps2::state::Stream &s) {
+@@ -1328,6 +1493,13 @@ void render_state(ps2::state::Stream &s) {
+     if (s.saving() && gpu_on()) {
+         gpu::download(g_memory);
+         gpu::read_state(vram, scale, clut);
++        // The GS emulation doesn't draw beside the native renderer: its pictures are the native renderer's,
++        // and the state holds the GS memory only (as from the CPU rasteriser; loading scales it).
++        if (native::enabled() && !gpu_draws()) {
++            native::store_targets(g_memory);
++            vram.clear();
++            scale = 1;
++        }
+     }
+ #endif
+     s.bytes(g_memory, kMemorySize);
+@@ -1344,6 +1516,7 @@ void render_state(ps2::state::Stream &s) {
          }
          gpu::write_state(vram, scale, clut);
      }
@@ -5837,10 +5798,10 @@ index 0000000..fd8ca4c
 +}
 diff --git a/runtime/src/gs/native/native.wgsl b/runtime/src/gs/native/native.wgsl
 new file mode 100644
-index 0000000..4c1d951
+index 0000000..667e457
 --- /dev/null
 +++ b/runtime/src/gs/native/native.wgsl
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,276 @@
 +// The native renderer (renderer.cpp): GS primitives drawn as ordinary GPU draws into RGBA16Float targets
 +// whose colour is stored as the GS's bytes / 255 and alpha as the GS's alpha / 128 (so 0x80 is 1.0, as the
 +// GS counts it, and blending by source or destination alpha works with the GPU's own blend factors).
@@ -5859,7 +5820,10 @@ index 0000000..4c1d951
 +override LINEAR: bool = false;   // bilinear (TEX1 MMAG), else nearest
 +override FBA: bool = false;
 +override SX: f32 = 1.0;          // PS2 pixels to target pixels, across and down (renderer.cpp's output_scale)
-+override SY: f32 = 1.0;      // alpha correction: the stored alpha gets its top bit
++override SY: f32 = 1.0;
++// Smooth textures (the setting): a decoded texture the game filters in 3D (STQ, bilinear, repeat or clamp)
++// sampled by the GPU, with its mipmaps and anisotropic filtering.
++override SMOOTH: bool = false;
 +
 +struct VertexIn {
 +    @location(0) pos: vec3<f32>,     // NDC x, y, and depth 0..1
@@ -5884,6 +5848,11 @@ index 0000000..4c1d951
 +};
 +@group(0) @binding(0) var tex: texture_2d<f32>;
 +@group(1) @binding(0) var<uniform> params: Params;
++// Smooth textures' samplers, by CLAMP's modes across and down: repeat or clamp.
++@group(2) @binding(0) var smooth_rr: sampler;
++@group(2) @binding(1) var smooth_rc: sampler;
++@group(2) @binding(2) var smooth_cr: sampler;
++@group(2) @binding(3) var smooth_cc: sampler;
 +
 +@vertex
 +fn vs(v: VertexIn) -> VertexOut {
@@ -5960,6 +5929,20 @@ index 0000000..4c1d951
 +    // 1/16 texel precision.
 +    if (!STQ && !LINEAR) {
 +        uv = uv + 1.0 / 2048.0;
++    }
++    if (SMOOTH && STQ && LINEAR && WRAP_S <= 1u && WRAP_T <= 1u && params.source.x == 0u) {
++        let n = stq.xy / stq.z;
++        var c: vec4<f32>;
++        if (WRAP_S == 0u && WRAP_T == 0u) {
++            c = textureSample(tex, smooth_rr, n);
++        } else if (WRAP_S == 0u) {
++            c = textureSample(tex, smooth_rc, n);
++        } else if (WRAP_T == 0u) {
++            c = textureSample(tex, smooth_cr, n);
++        } else {
++            c = textureSample(tex, smooth_cc, n);
++        }
++        return floor(c * 255.0 + 0.5);
 +    }
 +    if (params.source.x != 0u) {
 +        // A target: read at the internal resolution, inside the texture's TW x TH.
@@ -6172,10 +6155,10 @@ index 0000000..fe5a3ef
 +}
 diff --git a/runtime/src/gs/native/renderer.cpp b/runtime/src/gs/native/renderer.cpp
 new file mode 100644
-index 0000000..bed807a
+index 0000000..87ee5af
 --- /dev/null
 +++ b/runtime/src/gs/native/renderer.cpp
-@@ -0,0 +1,1804 @@
+@@ -0,0 +1,1915 @@
 +#include "renderer.hpp"
 +
 +#include "convert.hpp"
@@ -6292,6 +6275,13 @@ index 0000000..bed807a
 +WGPUQueue g_queue = nullptr;
 +// PS2 pixels to target pixels, across and down: a whole multiple, or a direct resolution's exact fraction.
 +float g_sx = 1.0f, g_sy = 1.0f;
++// The same for output_scale (read without g_mutex, by gpu.cpp's presentation); 0 before init.
++std::atomic<float> g_shown_sx{0.0f}, g_shown_sy{0.0f};
++// A settings change asked for another size (the internal resolution, or widescreen with a direct
++// resolution): the targets are made again at the next vblank (rescale).
++std::mutex g_scale_mutex;
++std::pair<float, float> g_scale_wanted{0.0f, 0.0f};
++std::atomic<bool> g_rescale{false};
 +
 +// A PS2 position (or size) in target pixels: the first target pixel at or past it (exact for whole multiples).
 +std::uint32_t scaled(std::uint32_t v, float s) { return static_cast<std::uint32_t>(std::ceil(static_cast<float>(v) * s - 0.001f)); }
@@ -6299,7 +6289,12 @@ index 0000000..bed807a
 +WGPUPipelineLayout g_draw_layout = nullptr;
 +WGPUTextureFormat g_depth_format = WGPUTextureFormat_Depth24PlusStencil8;  // 32-bit float with stencil when the GPU has it
 +bool g_dual = false;  // dual-source blending: FBA with blending by source alpha
-+WGPUBindGroupLayout g_texture_layout = nullptr, g_params_layout = nullptr;
++WGPUBindGroupLayout g_texture_layout = nullptr, g_params_layout = nullptr, g_smooth_layout = nullptr;
++WGPUBindGroup g_smooth_group = nullptr;  // smooth textures' samplers (group 2)
++// Smooth textures (the setting): mipmaps for decoded textures and the GPU's filtering for filtered 3D. A change
++// takes effect at the next vblank (the pipelines have it as a constant, the textures need their mipmaps).
++bool g_smooth = true;
++std::atomic<int> g_smooth_wanted{-1};
 +WGPUBindGroup g_no_texture = nullptr, g_params_group = nullptr;  // untextured draws' texture; Params by offset
 +WGPUBuffer g_params = nullptr;
 +std::uint64_t g_params_bytes = 0;
@@ -6382,11 +6377,43 @@ index 0000000..bed807a
 +
 +std::uint32_t bits(std::uint64_t v, int lo, int n) { return static_cast<std::uint32_t>((v >> lo) & ((1ull << n) - 1)); }
 +
++// The display step's pipeline, for the targets' scale now (SX and SY are its constants).
++void make_display() {
++    if (g_display) wgpuComputePipelineRelease(g_display);
++    WGPUPipelineLayoutDescriptor dl = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
++    dl.bindGroupLayoutCount = 1;
++    dl.bindGroupLayouts = &g_display_layout;
++    WGPUPipelineLayout display_layout = wgpuDeviceCreatePipelineLayout(g_device, &dl);
++    WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
++    cd.layout = display_layout;
++    cd.compute.module = g_module;
++    cd.compute.entryPoint = view("display");
++    WGPUConstantEntry display_scale[2] = {WGPU_CONSTANT_ENTRY_INIT, WGPU_CONSTANT_ENTRY_INIT};
++    display_scale[0].key = view("SX");
++    display_scale[0].value = g_sx;
++    display_scale[1].key = view("SY");
++    display_scale[1].value = g_sy;
++    cd.compute.constantCount = 2;
++    cd.compute.constants = display_scale;
++    g_display = wgpuDeviceCreateComputePipeline(g_device, &cd);
++    wgpuPipelineLayoutRelease(display_layout);
++}
++
 +void init() {
 +    if (g_ready) return;
 +    g_device = gpu::device();
 +    g_queue = gpu::queue();
 +    output_scale(g_sx, g_sy);
++    g_shown_sx = g_sx, g_shown_sy = g_sy;
++    ps2::add_graphics_listener([](const ps2::Graphics &before, const ps2::Graphics &now) {
++        float bx = 1.0f, by = 1.0f, nx = 1.0f, ny = 1.0f;
++        ps2::native_scale(before, bx, by);
++        ps2::native_scale(now, nx, ny);
++        if (bx == nx && by == ny) return;
++        std::lock_guard lock(g_scale_mutex);
++        g_scale_wanted = {nx, ny};
++        g_rescale = true;
++    });
 +    WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
 +    g_dual = wgpuDeviceHasFeature(g_device, WGPUFeatureName_DualSourceBlending);
 +    if (wgpuDeviceHasFeature(g_device, WGPUFeatureName_Depth32FloatStencil8)) g_depth_format = WGPUTextureFormat_Depth32FloatStencil8;
@@ -6413,9 +6440,42 @@ index 0000000..bed807a
 +    pe.buffer.minBindingSize = sizeof(Params);
 +    tld.entries = &pe;
 +    g_params_layout = wgpuDeviceCreateBindGroupLayout(g_device, &tld);
-+    const WGPUBindGroupLayout draw_groups[2] = {g_texture_layout, g_params_layout};
++    WGPUBindGroupLayoutEntry se[4];
++    WGPUBindGroupEntry sbe[4];
++    for (std::uint32_t i = 0; i < 4; ++i) {
++        se[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
++        se[i].binding = i;
++        se[i].visibility = WGPUShaderStage_Fragment;
++        se[i].sampler.type = WGPUSamplerBindingType_Filtering;
++        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
++        sd.addressModeU = (i & 2u) ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
++        sd.addressModeV = (i & 1u) ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
++        sd.magFilter = sd.minFilter = WGPUFilterMode_Linear;
++        sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
++        sd.lodMaxClamp = 32.0f;
++        sd.maxAnisotropy = 16;
++        sbe[i] = WGPU_BIND_GROUP_ENTRY_INIT;
++        sbe[i].binding = i;
++        sbe[i].sampler = wgpuDeviceCreateSampler(g_device, &sd);
++    }
++    tld.entryCount = 4;
++    tld.entries = se;
++    g_smooth_layout = wgpuDeviceCreateBindGroupLayout(g_device, &tld);
++    {
++        WGPUBindGroupDescriptor sgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++        sgd.layout = g_smooth_layout;
++        sgd.entryCount = 4;
++        sgd.entries = sbe;
++        g_smooth_group = wgpuDeviceCreateBindGroup(g_device, &sgd);
++        for (const WGPUBindGroupEntry &e : sbe) wgpuSamplerRelease(e.sampler);
++    }
++    g_smooth = ps2::graphics().smooth_textures;
++    ps2::add_graphics_listener([](const ps2::Graphics &before, const ps2::Graphics &now) {
++        if (before.smooth_textures != now.smooth_textures) g_smooth_wanted = now.smooth_textures ? 1 : 0;
++    });
++    const WGPUBindGroupLayout draw_groups[3] = {g_texture_layout, g_params_layout, g_smooth_layout};
 +    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-+    pld.bindGroupLayoutCount = 2;
++    pld.bindGroupLayoutCount = 3;
 +    pld.bindGroupLayouts = draw_groups;
 +    g_draw_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
 +    {
@@ -6449,23 +6509,7 @@ index 0000000..bed807a
 +    bld.entryCount = 3;
 +    bld.entries = e;
 +    g_display_layout = wgpuDeviceCreateBindGroupLayout(g_device, &bld);
-+    WGPUPipelineLayoutDescriptor dl = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-+    dl.bindGroupLayoutCount = 1;
-+    dl.bindGroupLayouts = &g_display_layout;
-+    WGPUPipelineLayout display_layout = wgpuDeviceCreatePipelineLayout(g_device, &dl);
-+    WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-+    cd.layout = display_layout;
-+    cd.compute.module = g_module;
-+    cd.compute.entryPoint = view("display");
-+    WGPUConstantEntry display_scale[2] = {WGPU_CONSTANT_ENTRY_INIT, WGPU_CONSTANT_ENTRY_INIT};
-+    display_scale[0].key = view("SX");
-+    display_scale[0].value = g_sx;
-+    display_scale[1].key = view("SY");
-+    display_scale[1].value = g_sy;
-+    cd.compute.constantCount = 2;
-+    cd.compute.constants = display_scale;
-+    g_display = wgpuDeviceCreateComputePipeline(g_device, &cd);
-+    wgpuPipelineLayoutRelease(display_layout);
++    make_display();
 +    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
 +    bd.size = 32;
 +    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
@@ -6606,7 +6650,7 @@ index 0000000..bed807a
 +        {"ATST", k.alpha_test}, {"AREF", k.alpha_ref}, {"AFAILED", failed ? 1.0 : 0.0}, {"TEXTURED", k.textured ? 1.0 : 0.0},
 +        {"STQ", k.stq ? 1.0 : 0.0}, {"TFX", k.tfx}, {"TCC", k.tcc ? 1.0 : 0.0}, {"FOG", k.fog ? 1.0 : 0.0},
 +        {"WRAP_S", k.wrap_s}, {"WRAP_T", k.wrap_t}, {"LINEAR", k.linear_mag ? 1.0 : 0.0}, {"FBA", k.fba ? 1.0 : 0.0},
-+        {"SX", g_sx}, {"SY", g_sy}};
++        {"SX", g_sx}, {"SY", g_sy}, {"SMOOTH", g_smooth ? 1.0 : 0.0}};
 +    constexpr std::size_t kConstants = sizeof values / sizeof values[0];
 +    WGPUConstantEntry constants[kConstants];
 +    for (std::size_t i = 0; i < kConstants; ++i) {
@@ -6930,10 +6974,13 @@ index 0000000..bed807a
 +                std::fclose(f);
 +            }
 +        }
++        std::vector<std::vector<std::uint32_t>> mips;
++        if (g_smooth) mip_chain(rgba, tw, th, mips);
 +        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
 +        td.size = {tw, th, 1};
 +        td.format = WGPUTextureFormat_RGBA8Unorm;
 +        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
++        td.mipLevelCount = 1 + static_cast<std::uint32_t>(mips.size());
 +        Cached c{key, g_next_texture++, wgpuDeviceCreateTexture(g_device, &td), nullptr, now};
 +        c.view = wgpuTextureCreateView(c.texture, nullptr);
 +        c.group = texture_group(c.view);
@@ -6944,6 +6991,14 @@ index 0000000..bed807a
 +        layout.rowsPerImage = th;
 +        const WGPUExtent3D size{tw, th, 1};
 +        wgpuQueueWriteTexture(g_queue, &dst, rgba.data(), rgba.size() * 4, &layout, &size);
++        for (std::uint32_t level = 1; level <= mips.size(); ++level) {
++            const std::uint32_t lw = std::max(tw >> level, 1u), lh = std::max(th >> level, 1u);
++            dst.mipLevel = level;
++            layout.bytesPerRow = lw * 4;
++            layout.rowsPerImage = lh;
++            const WGPUExtent3D level_size{lw, lh, 1};
++            wgpuQueueWriteTexture(g_queue, &dst, mips[level - 1].data(), mips[level - 1].size() * 4, &layout, &level_size);
++        }
 +        g_cache.push_back(c);
 +        id = c.id;
 +    }
@@ -7127,6 +7182,7 @@ index 0000000..bed807a
 +            rp.depthStencilAttachment = &da;
 +            pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
 +            wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_vertices, 0, bytes);
++            wgpuRenderPassEncoderSetBindGroup(pass, 2, g_smooth_group, 0, nullptr);
 +            bound = nullptr;
 +            set = Set{};
 +        };
@@ -7474,94 +7530,75 @@ index 0000000..bed807a
 +    return true;
 +}
 +
-+// Whole frame id drawn again into the replay targets from VU1's work run again (vif::replay_kicks), each
-+// primitive VU1 kicked with the vertices the run kicked in its place; anything else as drawn. With the
-+// game's own log that is the frame itself (PS2_ENGINE_REPLAY checks it).
-+bool replay_engine(std::uint64_t id, std::uint32_t fbp, std::uint32_t fbw) {
-+    if (!g_recording || !id) return false;
-+    std::uint32_t slot = 0;
-+    while (slot < kSlots && (slot == g_filling || g_records[slot].id != id)) ++slot;
-+    if (slot == kSlots) return false;
-+    Record &r = g_records[slot];
-+    static const bool log = std::getenv("PS2_ENGINE_LOG") != nullptr;
-+    const auto fail = [&](const char *why) {
-+        if (log) std::fprintf(stderr, "[engine] %llu: not replayed (%s)\n", static_cast<unsigned long long>(frame_count()), why);
-+        return false;
-+    };
-+    if (!r.whole || r.batches.empty()) return fail("not a whole frame");
-+    if (!r.first_kick) return fail("nothing from VU1");
-+    if (std::find(r.colours.begin(), r.colours.end(), std::pair{fbp, fbw}) == r.colours.end()) return fail("the displayed target not drawn");
-+    static std::vector<std::vector<std::uint8_t>> packets;
-+    const auto t0 = std::chrono::steady_clock::now();
-+    if (!vif::replay_kicks(r.first_kick, r.last_kick, packets)) return fail("VIF1's log doesn't reach");
-+    const auto t1 = std::chrono::steady_clock::now();
-+    static std::vector<std::vector<gif::PacketVertex>> kicked;
-+    kicked.resize(packets.size());
-+    gif::PacketRegs regs;
-+    for (std::size_t k = 0; k < packets.size(); ++k) {
-+        kicked[k].clear();
-+        gif::vertices(packets[k].data(), static_cast<std::uint32_t>(packets[k].size() / 16), regs, kicked[k]);
-+    }
-+    static std::vector<GpuVertex> verts, again;
-+    verts = r.verts;
-+    std::size_t moved = 0, kept = 0;
-+    for (const Prim &p : r.prims) {
-+        Vertex v[3] = {p.v[0], p.v[1], p.v[2]};
-+        bool found = true;
-+        for (int i = 0; i < p.count && found; ++i) {
-+            if (!p.origin[i].kick) continue;
-+            const std::size_t k = p.origin[i].kick - r.first_kick;
-+            if (k >= kicked.size() || p.origin[i].index >= kicked[k].size()) {
-+                found = false;
-+                break;
-+            }
-+            const gif::PacketVertex &pv = kicked[k][p.origin[i].index];
-+            Vertex &o = v[i];
-+            o.x = pv.x, o.y = pv.y, o.z = pv.z;
-+            if (pv.known & gif::kKnownFog) o.f = pv.f;
-+            if (pv.known & gif::kKnownRgbaq) {
-+                o.r = static_cast<std::uint8_t>(pv.rgbaq), o.g = static_cast<std::uint8_t>(pv.rgbaq >> 8);
-+                o.b = static_cast<std::uint8_t>(pv.rgbaq >> 16), o.a = static_cast<std::uint8_t>(pv.rgbaq >> 24);
-+                const std::uint32_t qbits = static_cast<std::uint32_t>(pv.rgbaq >> 32);
-+                std::memcpy(&o.q, &qbits, 4);
-+            }
-+            if (pv.known & gif::kKnownSt) {
-+                const std::uint32_t sbits = static_cast<std::uint32_t>(pv.st), tbits = static_cast<std::uint32_t>(pv.st >> 32);
-+                std::memcpy(&o.s, &sbits, 4);
-+                std::memcpy(&o.t, &tbits, 4);
-+            }
-+            if (pv.known & gif::kKnownUv) o.u = static_cast<std::uint32_t>(pv.uv) & 0x3FFFu, o.v = static_cast<std::uint32_t>(pv.uv >> 16) & 0x3FFFu;
-+        }
-+        again.clear();
-+        if (found) convert(p.attributes, p.xyoffset, p.zbuf, v, p.count, again);
-+        if (!found || again.size() != p.added) {
-+            ++kept;
-+            continue;
-+        }
-+        std::copy(again.begin(), again.end(), verts.begin() + p.first);
-+        ++moved;
-+    }
-+    if (log) {
-+        const auto t2 = std::chrono::steady_clock::now();
-+        std::size_t differ = 0;
-+        for (std::size_t i = 0; i < verts.size(); ++i)
-+            if (std::memcmp(&verts[i], &r.verts[i], sizeof(GpuVertex)) != 0) ++differ;
-+        std::fprintf(stderr, "[engine] %llu: kicks %u..%u (%zu run), %zu primitives redrawn, %zu kept, %zu of %zu vertices differ; VU1 %.2f ms, vertices %.2f ms\n",
-+                     static_cast<unsigned long long>(frame_count()), r.first_kick, r.last_kick, packets.size(), moved, kept, differ, verts.size(),
-+                     std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
-+    }
-+    if (r.pairing.valid()) r.pairing.wait();
++float from_half(std::uint16_t h) {
++    const std::uint32_t sign = (h >> 15) & 1u, exponent = (h >> 10) & 31u, mantissa = h & 1023u;
++    float v = exponent == 0 ? std::ldexp(static_cast<float>(mantissa), -24)
++              : exponent == 31 ? (mantissa ? NAN : INFINITY)
++                               : std::ldexp(static_cast<float>(mantissa | 1024u), static_cast<int>(exponent) - 25);
++    return sign ? -v : v;
++}
++
++// The top rows of a colour target (RGBA16Float) read back: 4 halves a pixel, rows of `row` bytes.
++std::vector<std::uint16_t> read_colour(const Texture &t, std::uint32_t rows, std::uint32_t &row) {
++    row = (t.width * 8 + 255) & ~255u;
++    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
++    bd.size = static_cast<std::uint64_t>(row) * rows;
++    bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
++    WGPUBuffer buf = wgpuDeviceCreateBuffer(g_device, &bd);
 +    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-+    for (const auto &[at, w] : r.colours) copy_whole(enc, texture(g_snap_colour[slot], at, w, false), texture(g_replay_colour, at, w, false));
-+    for (const auto &[at, w] : r.depths) copy_whole(enc, texture(g_snap_depth[slot], at, w, true), texture(g_replay_depth, at, w, true));
++    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++    from.texture = t.texture;
++    WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
++    to.buffer = buf;
++    to.layout.bytesPerRow = row;
++    to.layout.rowsPerImage = rows;
++    const WGPUExtent3D size{t.width, rows, 1};
++    wgpuCommandEncoderCopyTextureToBuffer(enc, &from, &to, &size);
 +    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
 +    wgpuQueueSubmit(g_queue, 1, &cmd);
 +    wgpuCommandBufferRelease(cmd);
 +    wgpuCommandEncoderRelease(enc);
-+    encode(r.batches, verts, true);
-+    const std::vector<Batch> shown = shown_again(r, fbp, fbw);
-+    if (!shown.empty()) encode(shown, verts, true);
-+    return true;
++    bool done = false;
++    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
++    cb.mode = WGPUCallbackMode_AllowProcessEvents;
++    cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
++    cb.userdata1 = &done;
++    wgpuBufferMapAsync(buf, WGPUMapMode_Read, 0, bd.size, cb);
++    while (!done) wgpuDevicePoll(g_device, true, nullptr);
++    std::vector<std::uint16_t> out(bd.size / 2);
++    std::memcpy(out.data(), wgpuBufferGetConstMappedRange(buf, 0, bd.size), bd.size);
++    wgpuBufferUnmap(buf);
++    wgpuBufferRelease(buf);
++    return out;
++}
++
++// The live targets into a copy of GS memory, one PS2 pixel each (the internal-resolution pixel at its top
++// left), in their own formats, oldest first so the latest drawn wins where they overlap.
++void store_live(std::uint8_t *memory) {
++    std::vector<const Live *> order;
++    for (const Live &l : g_live) order.push_back(&l);
++    std::sort(order.begin(), order.end(), [](const Live *a, const Live *b) { return a->order < b->order; });
++    for (const Live *l : order) {
++        const auto found = g_colour.find({l->fbp, l->fbw});
++        if (found == g_colour.end() || !found->second.texture || !l->rows) continue;
++        const Texture &t = found->second;
++        const std::uint32_t width = std::max<std::uint32_t>(l->fbw, 1) * 64, rows = std::min(l->rows, kTargetHeight);
++        const std::uint32_t scaled_rows = std::min(t.height, scaled(rows - 1, g_sy) + 1);
++        std::uint32_t row = 0;
++        const std::vector<std::uint16_t> px = read_colour(t, scaled_rows, row);
++        const bool sixteen = sixteen_bit(l->psm);
++        for (std::uint32_t y = 0; y < rows; ++y)
++            for (std::uint32_t x = 0; x < width; ++x) {
++                const std::uint16_t *c = &px[(static_cast<std::size_t>(scaled(y, g_sy)) * row) / 2 + static_cast<std::size_t>(std::min(scaled(x, g_sx), t.width - 1)) * 4];
++                std::uint32_t b[4];
++                for (int i = 0; i < 3; ++i) b[i] = static_cast<std::uint32_t>(std::lround(std::clamp(from_half(c[i]), 0.0f, 1.0f) * 255.0f));
++                b[3] = static_cast<std::uint32_t>(std::lround(std::clamp(from_half(c[3]), 0.0f, 2.0f) * 128.0f));
++                b[3] = std::min(b[3], 255u);
++                const std::uint32_t v = sixteen ? (b[0] >> 3) | ((b[1] >> 3) << 5) | ((b[2] >> 3) << 10) | ((b[3] >= 128 ? 1u : 0u) << 15)
++                                                : b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
++                swizzle::write_pixel(memory, l->psm, l->fbp, l->fbw, x, y, v);
++            }
++    }
 +}
 +
 +// PS2_NATIVE_CHECK=depth: the native depth target against the GS emulation's depth buffer, every display.
@@ -7656,7 +7693,9 @@ index 0000000..bed807a
 +}
 +
 +void output_scale(float &across, float &down) {
-+    // Taken once, like the renderer: the targets keep their size while playing.
++    // The targets' size now; before they exist, the settings' (PS2_SCALE or PS2_RESOLUTION override it).
++    across = g_shown_sx, down = g_shown_sy;
++    if (across > 0.0f) return;
 +    static const std::pair<float, float> scale = [] {
 +        ps2::Graphics g = ps2::graphics();
 +        if (const char *v = std::getenv("PS2_SCALE")) g.resolution = 0, g.scale = std::atoi(v);
@@ -7704,7 +7743,8 @@ index 0000000..bed807a
 +    if (g_upload.active) g_upload.drawn = true;
 +    if (bits(s.pabe, 0, 1) && key.blend) unsupported("per-pixel alpha blending (PABE)");
 +    if (bits(s.scanmsk, 0, 2) >= 2) unsupported("scan mask");
-+    if (bits(s.dthe, 0, 1) && sixteen_bit(target.psm)) unsupported("dithering into a 16-bit target");
++    // Dithering (DTHE) is left out on purpose: targets keep full colour, 16-bit ones too (as PS2-accurate's
++    // high colour does), so there is no banding for it to hide.
 +    const int step = shadow_step(s, ctx, v[count - 1]);
 +    Stencil stencil = step > 0 ? kUp : step < 0 ? kDown : sixteen_bit(target.psm) && (key.colour_mask & 0xFFFFFFu) != 0xFFFFFFu ? kClear : kKeep;
 +    // The destination alpha test (DATE; DATM: which alpha top bit passes).
@@ -7876,15 +7916,73 @@ index 0000000..bed807a
 +    g_upload = Upload{};
 +}
 +
++// The draw pipelines released: made again, with the constants of now, as they're next needed.
++void drop_pipelines() {
++    for (const Pipeline &p : g_pipelines) wgpuRenderPipelineRelease(p.pipeline);
++    g_pipelines.clear();
++    g_pipeline_index.clear();
++}
++
++// Every target released (they are made again, at the current size, when next drawn into).
++void release_targets() {
++    const auto release = [](std::map<std::pair<std::uint32_t, std::uint32_t>, Texture> &all) {
++        for (auto &[at, t] : all) {
++            if (t.group) wgpuBindGroupRelease(t.group);
++            if (t.view) wgpuTextureViewRelease(t.view);
++            if (t.texture) wgpuTextureRelease(t.texture);
++        }
++        all.clear();
++    };
++    release(g_colour), release(g_depth), release(g_replay_colour), release(g_replay_depth);
++    for (std::uint32_t i = 0; i < kSlots; ++i) release(g_snap_colour[i]), release(g_snap_depth[i]);
++}
++
++// A settings change's new size, at a vblank: the live targets go into memory, where the game's reads of
++// them find them until it draws them again, and the targets are made again at the new size.
++void rescale() {
++    std::pair<float, float> wanted;
++    {
++        std::lock_guard lock(g_scale_mutex);
++        wanted = g_scale_wanted;
++    }
++    if (wanted.first == g_sx && wanted.second == g_sy) return;
++    store_live(g_mem.data());
++    for (const Live &l : g_live) {
++        const auto [first, end] = span(l.fbp, l.fbw, l.psm, l.rows);
++        forget(first, end);
++    }
++    g_live.clear();
++    release_targets();
++    reset_records();
++    g_sx = wanted.first, g_sy = wanted.second;
++    g_shown_sx = g_sx, g_shown_sy = g_sy;
++    drop_pipelines();  // they have the scale as constants
++    make_display();
++    std::fprintf(stderr, "[native] now %g x %g (%u x %u drawn at %u x %u)\n", g_sx, g_sy, 512u, 448u, scaled(512, g_sx), scaled(448, g_sy));
++}
++
++void store_targets(std::uint8_t *memory) {
++    std::lock_guard lock(g_mutex);
++    if (!g_ready) return;
++    flush();
++    store_live(memory);
++}
++
 +void vblank() {
 +    std::lock_guard lock(g_mutex);
 +    if (!g_ready) return;
 +    flush();
 +    end_frame();
++    if (g_rescale.exchange(false)) rescale();
++    if (const int smooth = g_smooth_wanted.exchange(-1); smooth >= 0 && (smooth == 1) != g_smooth) {
++        g_smooth = smooth == 1;
++        drop_pipelines();
++        forget(0, kMemorySize / 256 * 2);  // decoded again, with or without mipmaps
++        reset_records();
++    }
 +    // Frame interpolation follows the setting from the next frame (PS2_NATIVE_REPLAY turns it on).
 +    static const bool replay_check = std::getenv("PS2_NATIVE_REPLAY") != nullptr;
-+    static const bool engine_check = std::getenv("PS2_ENGINE_REPLAY") != nullptr;
-+    const bool wanted = ps2::graphics().frame_rate > 60 || replay_check || engine_check || std::getenv("PS2_NATIVE_MATCH");
++    const bool wanted = ps2::graphics().frame_rate > 60 || replay_check || std::getenv("PS2_NATIVE_MATCH");
 +    if (wanted != g_recording) {
 +        g_recording = wanted;
 +        reset_records();
@@ -7933,11 +8031,7 @@ index 0000000..bed807a
 +    // PS2_NATIVE_REPLAY=<t> (checking frame interpolation): every display shows the last frame replayed at t
 +    // (1: should be the frame itself).
 +    static const char *const replay_check = std::getenv("PS2_NATIVE_REPLAY");
-+    // PS2_ENGINE_REPLAY=1 (checking engine-level interpolation): every display shows the last frame drawn again
-+    // from VU1's work run again (should be the frame itself).
-+    static const bool engine_check = std::getenv("PS2_ENGINE_REPLAY") != nullptr;
-+    const bool replayed = g_show_replay || (replay_check && g_recorded >= 2 && replay_at(g_recorded, std::strtof(replay_check, nullptr), src.fbp, src.fbw)) ||
-+                          (engine_check && g_recorded >= 2 && replay_engine(g_recorded, src.fbp, src.fbw));
++    const bool replayed = g_show_replay || (replay_check && g_recorded >= 2 && replay_at(g_recorded, std::strtof(replay_check, nullptr), src.fbp, src.fbw));
 +    const auto &shown_targets = replayed ? g_replay_colour : g_colour;
 +    const auto found = shown_targets.find({shown, src.fbw});
 +    if (std::getenv("PS2_NATIVE_LOG")) {
@@ -7982,10 +8076,10 @@ index 0000000..bed807a
 +}
 diff --git a/runtime/src/gs/native/renderer.hpp b/runtime/src/gs/native/renderer.hpp
 new file mode 100644
-index 0000000..101c4a2
+index 0000000..8128fbb
 --- /dev/null
 +++ b/runtime/src/gs/native/renderer.hpp
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +
 +#include "../gpu/gpu.hpp"
@@ -7999,7 +8093,7 @@ index 0000000..101c4a2
 +// GS memory, so presentation, effects and frame dumps stay as they are.
 +namespace ps2::gs::native {
 +
-+// On with PS2_RENDERER=native (while it is being built; a setting later).
++// On with the settings' renderer (native, the default), or PS2_RENDERER=native or accurate (development runs).
 +bool enabled();
 +// One primitive, as gs.cpp draws it (1, 2 or 3 vertices).
 +void draw(const State &s, const Vertex *v, int count, const Origin *origin = nullptr);
@@ -8012,6 +8106,9 @@ index 0000000..101c4a2
 +void load_palette(std::uint64_t tex0, std::uint64_t texclut);
 +// A save state was loaded: GS memory as it holds it (the native targets start over from memory).
 +void load_memory(const std::uint8_t *memory);
++// For a save state: the live targets written into this copy of GS memory, one PS2 pixel each, so a state
++// saved with the native renderer holds the pictures as the GS's memory would.
++void store_targets(std::uint8_t *memory);
 +// Each frame, at vblank: pending draws go to the GPU, unused textures leave the cache.
 +void vblank();
 +// The displayed part of a target into the presentation buffer at word offset base, as gpu.cpp's display
@@ -8037,10 +8134,10 @@ index 0000000..101c4a2
 +}
 diff --git a/runtime/src/gs/native/texture.cpp b/runtime/src/gs/native/texture.cpp
 new file mode 100644
-index 0000000..fa647ca
+index 0000000..356aa3d
 --- /dev/null
 +++ b/runtime/src/gs/native/texture.cpp
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,105 @@
 +#include "texture.hpp"
 +
 +#include "../gs.hpp"
@@ -8118,12 +8215,40 @@ index 0000000..fa647ca
 +}
 +
 +}
++
++namespace ps2::gs::native {
++
++void mip_chain(const std::vector<std::uint32_t> &rgba, std::uint32_t w, std::uint32_t h, std::vector<std::vector<std::uint32_t>> &levels) {
++    levels.clear();
++    const std::vector<std::uint32_t> *from = &rgba;
++    while (w > 1 || h > 1) {
++        const std::uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u), sx = w > 1 ? 2 : 1, sy = h > 1 ? 2 : 1;
++        std::vector<std::uint32_t> next(static_cast<std::size_t>(nw) * nh);
++        for (std::uint32_t y = 0; y < nh; ++y)
++            for (std::uint32_t x = 0; x < nw; ++x) {
++                std::uint32_t out = 0;
++                for (int c = 0; c < 32; c += 8) {
++                    std::uint32_t sum = 0;
++                    for (std::uint32_t dy = 0; dy < sy; ++dy)
++                        for (std::uint32_t dx = 0; dx < sx; ++dx) sum += ((*from)[static_cast<std::size_t>(y * sy + dy) * w + x * sx + dx] >> c) & 0xFFu;
++                    const std::uint32_t n = sx * sy;
++                    out |= ((sum + n / 2) / n) << c;
++                }
++                next[static_cast<std::size_t>(y) * nw + x] = out;
++            }
++        levels.push_back(std::move(next));
++        from = &levels.back();
++        w = nw, h = nh;
++    }
++}
++
++}
 diff --git a/runtime/src/gs/native/texture.hpp b/runtime/src/gs/native/texture.hpp
 new file mode 100644
-index 0000000..7fa885c
+index 0000000..2fc6d02
 --- /dev/null
 +++ b/runtime/src/gs/native/texture.hpp
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,34 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -8153,6 +8278,9 @@ index 0000000..7fa885c
 +// (colours, or palette indices) row by row, then those as RGBA8.
 +void read_raw(const std::uint8_t *mem, std::uint64_t tex0, std::vector<std::uint32_t> &raw);
 +void to_rgba(std::uint64_t tex0, std::uint64_t texa, const std::uint32_t *palette, const std::vector<std::uint32_t> &raw, std::vector<std::uint32_t> &rgba);
++// The mipmaps of a w x h RGBA8 texture (powers of two): each level half the one before (a side at 1 stays 1),
++// a texel the rounded average of the 2 x 2 (or 2 x 1) it covers, channel by channel; down to 1 x 1.
++void mip_chain(const std::vector<std::uint32_t> &rgba, std::uint32_t w, std::uint32_t h, std::vector<std::vector<std::uint32_t>> &levels);
 +
 +}
 diff --git a/runtime/src/gs/queue.cpp b/runtime/src/gs/queue.cpp
@@ -11715,7 +11843,7 @@ index 86f8ca9..3cb7084 100644
  #ifdef __EMSCRIPTEN__
  EM_ASYNC_JS(void, ps2_browser_yield, (), {
 diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
-index 49ec09c..926230e 100644
+index 49ec09c..9247b1e 100644
 --- a/runtime/src/vif.cpp
 +++ b/runtime/src/vif.cpp
 @@ -6,10 +6,15 @@
@@ -11734,22 +11862,10 @@ index 49ec09c..926230e 100644
  #include <vector>
  
  namespace ps2::vif {
-@@ -26,12 +31,43 @@ struct Unit {
+@@ -26,12 +31,29 @@ struct Unit {
  
  Unit g_units[2];
  Unit g_vu_side;
-+Unit *g_replaying = nullptr;  // VIF1 while replay_kicks runs the log again
-+
-+// The log replay_kicks runs again: from each VIF1 DMA start, VU1's and VIF1's state then and the commands
-+// run since (each: the command word, how many data words, the data).
-+struct Segment {
-+    std::uint64_t kicks = 0;  // VU1's kicks before it
-+    vu::Vu1State vu;
-+    Unit unit;
-+    std::vector<std::uint32_t> words;
-+};
-+std::deque<std::unique_ptr<Segment>> g_segments;
-+bool g_logging = false;     // the whole log (PS2_ENGINE_REPLAY: replay_kicks)
 +bool g_summarizing = false;  // chunks (frame interpolation)
 +
 +// Where the words VIF1 runs came from: the block being run (data, its REF source) or what pending holds
@@ -11765,22 +11881,19 @@ index 49ec09c..926230e 100644
 +constexpr std::size_t kChunks = 32768;  // about 25 frames
 +std::uint64_t g_chunk_key = 1469598103934665603ull;
 +void mix(std::uint64_t v) { g_chunk_key = (g_chunk_key ^ v) * 1099511628211ull; }
-+constexpr std::size_t kSegments = 256;  // about a dozen frames
  std::uint64_t g_commands[2][128];
  std::uint8_t g_dry_run[16384];
  
  bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
--bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
+ bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
 -Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
-+bool shadow(int unit) { return unit == 1 && !g_replaying && gs::queue::vu_active() && !on_vu_thread(); }
 +Unit &state(int unit) {
-+    if (unit == 1 && g_replaying) return *g_replaying;
 +    return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit];
 +}
  
  std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
  std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
-@@ -217,8 +253,53 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
+@@ -217,7 +239,45 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
      }
  }
  
@@ -11800,7 +11913,7 @@ index 49ec09c..926230e 100644
 +
 +// A command, summarised into chunks while frame interpolation is on.
  void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-+    if (unit != 1 || !g_summarizing || g_replaying || shadow(unit)) {
++    if (unit != 1 || !g_summarizing || shadow(unit)) {
 +        execute_command(unit, cmd, data);
 +        return;
 +    }
@@ -11824,43 +11937,9 @@ index 49ec09c..926230e 100644
 +
 +void execute_command(int unit, std::uint32_t cmd, const std::uint32_t *data) {
      Unit &u = state(unit);
-+    if (unit == 1 && g_logging && !g_replaying && !g_segments.empty() && !shadow(unit)) {
-+        std::vector<std::uint32_t> &log = g_segments.back()->words;
-+        const std::uint32_t n = data_words(unit, cmd);
-+        log.push_back(cmd);
-+        log.push_back(n);
-+        log.insert(log.end(), data, data + n);
-+    }
      const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
      u.code = cmd;
-     if (!on_vu_thread()) ++g_commands[unit][op];
-@@ -229,7 +310,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-     case 0x03: u.base = imm & 0x3FFu; break;
-     case 0x04: u.itops = imm & 0x3FFu; break;
-     case 0x05: u.mode = imm & 3u; break;
--    case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
-+    case 0x06: if (!g_replaying) gif::set_path3_masked((imm >> 15) & 1u); break;
-     case 0x07: u.mark = imm; break;
-     case 0x10: case 0x11: case 0x13: break;
-     case 0x14: case 0x15: run_vu(unit, imm * 8u); break;
-@@ -253,6 +334,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-         break;
-     }
-     case 0x50: case 0x51:
-+        if (g_replaying) break;
-         if (shadow(unit)) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
-         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
-         break;
-@@ -261,7 +343,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
-         else std::fprintf(stderr, "[vif%d] unknown command 0x%08X\n", unit, cmd);
-         break;
-     }
--    if ((cmd & 0x80000000u) && !(u.err & 1u)) {
-+    if ((cmd & 0x80000000u) && !(u.err & 1u) && !g_replaying) {
-         u.stat |= 0xC00u;
-         u.stalled = true;
-         if (!on_vu_thread()) hw::intc_raise(4u + static_cast<unsigned>(unit));
-@@ -286,6 +368,18 @@ void process(int unit) {
+@@ -286,6 +346,18 @@ void process(int unit) {
      Unit &u = state(unit);
      const std::size_t pos = run(unit, u.pending.data(), u.pending.size());
      u.pending.erase(u.pending.begin(), u.pending.begin() + static_cast<std::ptrdiff_t>(pos));
@@ -11879,7 +11958,7 @@ index 49ec09c..926230e 100644
  }
  
  }
-@@ -305,24 +399,110 @@ void stats() {
+@@ -305,24 +377,52 @@ void stats() {
      }
  }
  
@@ -11916,32 +11995,12 @@ index 49ec09c..926230e 100644
 +        gs::queue::vu().post(gs::queue::kVif1Start, 0, 0, nullptr, 0);
 +        return;
 +    }
-+    static const bool forced = std::getenv("PS2_ENGINE_REPLAY") != nullptr;
 +    static const bool matching = std::getenv("PS2_NATIVE_MATCH") != nullptr || std::getenv("PS2_NATIVE_REPLAY") != nullptr;
-+    g_summarizing = forced || matching || ps2::graphics().frame_rate > 60;
-+    g_logging = forced;
++    g_summarizing = matching || ps2::graphics().frame_rate > 60;
 +    if (!g_summarizing) {
 +        std::lock_guard lock(g_chunks_mutex);
 +        g_chunks.clear();
 +    }
-+    if (!g_logging) {
-+        g_segments.clear();
-+        return;
-+    }
-+    std::unique_ptr<Segment> seg;
-+    if (g_segments.size() >= kSegments) {
-+        seg = std::move(g_segments.front());  // reused: its buffers stay allocated
-+        g_segments.pop_front();
-+        seg->words.clear();
-+    } else {
-+        seg = std::make_unique<Segment>();
-+    }
-+    seg->kicks = vu::kicks();
-+    vu::save_vu1(seg->vu);
-+    seg->unit = state(1);
-+    seg->unit.pending.clear();  // what it holds is logged as it runs
-+    seg->unit.stalled = false;
-+    g_segments.push_back(std::move(seg));
 +}
 +
 +void chunks(std::uint32_t first, std::uint32_t last, std::vector<Chunk> &out) {
@@ -11952,49 +12011,11 @@ index 49ec09c..926230e 100644
 +        if (c.kicks_before + 1 >= first && c.kicks_before < last) out.push_back(c);
 +}
 +
-+bool replay_kicks(std::uint64_t first, std::uint64_t last, std::vector<std::vector<std::uint8_t>> &packets) {
-+    packets.clear();
-+    if (!first || last < first) return false;
-+    // The latest segment that starts before the first kick wanted.
-+    std::size_t from = g_segments.size();
-+    for (std::size_t i = g_segments.size(); i-- > 0;)
-+        if (g_segments[i]->kicks < first) {
-+            from = i;
-+            break;
-+        }
-+    if (from == g_segments.size()) return false;
-+    static vu::Vu1State real;
-+    vu::save_vu1(real);
-+    const Segment &start = *g_segments[from];
-+    vu::load_vu1(start.vu);
-+    Unit unit = start.unit;
-+    g_replaying = &unit;
-+    std::vector<std::vector<std::uint8_t>> kicked;
-+    vu::capture_kicks(&kicked);
-+    const std::uint64_t wanted = last - start.kicks;
-+    for (std::size_t i = from; i < g_segments.size() && kicked.size() < wanted; ++i) {
-+        const std::vector<std::uint32_t> &log = g_segments[i]->words;
-+        for (std::size_t at = 0; at + 2 <= log.size() && kicked.size() < wanted;) {
-+            const std::uint32_t cmd = log[at], n = log[at + 1];
-+            execute(1, cmd, log.data() + at + 2);
-+            unit.stalled = false;
-+            at += 2 + n;
-+        }
-+    }
-+    vu::capture_kicks(nullptr);
-+    g_replaying = nullptr;
-+    vu::load_vu1(real);
-+    if (kicked.size() < wanted) return false;
-+    const std::size_t skip = static_cast<std::size_t>(first - start.kicks - 1);
-+    for (std::size_t k = skip; k < wanted; ++k) packets.push_back(std::move(kicked[k]));
-+    return true;
-+}
-+
  std::uint32_t read(int unit, std::uint32_t reg) {
      const Unit &u = state(unit);
      switch (reg) {
 diff --git a/runtime/src/vif.hpp b/runtime/src/vif.hpp
-index 45624eb..a1d96d0 100644
+index 45624eb..76b0712 100644
 --- a/runtime/src/vif.hpp
 +++ b/runtime/src/vif.hpp
 @@ -1,6 +1,7 @@
@@ -12005,7 +12026,7 @@ index 45624eb..a1d96d0 100644
  
  namespace ps2::state {
  class Stream;
-@@ -13,8 +14,26 @@ void state(ps2::state::Stream &s);
+@@ -13,8 +14,22 @@ void state(ps2::state::Stream &s);
  void reset();
  void reset_vu_side();
  void stats();
@@ -12013,11 +12034,8 @@ index 45624eb..a1d96d0 100644
 +// source: where in memory a DMA REF tag took the data from (0 for data in the chain itself, or not a DMA).
 +void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc, std::uint32_t source = 0);
  bool stalled(int unit);
-+// Frame interpolation: while it is on (graphics().frame_rate above 60, or PS2_ENGINE_REPLAY), VIF1's commands
-+// are logged as it runs them, with VU1's and VIF1's state each time a VIF1 DMA starts (chain_start). replay_kicks
-+// runs the logged commands again on a copy of that state and gives the packets VU1 kicked, first..last by the
-+// GS's count (gs::begin_kick), without touching the real VIF1, VU1 or GIF; false when the log no longer
-+// reaches back to first (or never reached last). On the thread that runs VIF1 for real.
++// A VIF1 DMA starts: whether VIF1 summarises VU1's work (chunks, below) follows the frame rate setting
++// (frame interpolation above 60), from here on.
 +void chain_start();
 +// What VU1 drew, one microprogram call at a time (frame interpolation pairs them between frames): key tells
 +// alike calls apart (the program, the unpacks' formats and the memory a DMA REF took their data from, not
@@ -12029,12 +12047,11 @@ index 45624eb..a1d96d0 100644
 +    std::uint32_t kicks_before = 0, kicks = 0;
 +};
 +void chunks(std::uint32_t first, std::uint32_t last, std::vector<Chunk> &out);
-+bool replay_kicks(std::uint64_t first, std::uint64_t last, std::vector<std::vector<std::uint8_t>> &packets);
  std::uint32_t read(int unit, std::uint32_t reg);
  void write(int unit, std::uint32_t reg, std::uint32_t value);
  
 diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
-index e83b8c9..8a7dd7f 100644
+index e83b8c9..8145936 100644
 --- a/runtime/src/vu_micro.cpp
 +++ b/runtime/src/vu_micro.cpp
 @@ -12,6 +12,7 @@
@@ -12045,16 +12062,15 @@ index e83b8c9..8a7dd7f 100644
  #include <cmath>
  #include <cstdio>
  #include <cstdlib>
-@@ -50,6 +51,8 @@ std::uint32_t g_generation[2] = {1, 1};
+@@ -50,6 +51,7 @@ std::uint32_t g_generation[2] = {1, 1};
  // programs (setting TOP to 0) while a VU1 program runs, and one shared value
  // let VU1 read VU0's TOP mid-program (MGS2 then drew from the wrong buffer)
  std::uint32_t g_top[2] = {}, g_itop[2] = {};
-+std::vector<std::vector<std::uint8_t>> *g_captured = nullptr;  // capture_kicks
 +std::uint64_t g_kicks = 0;
  
  struct QDelay {
      std::uint32_t generation = 0, value = 0;
-@@ -482,7 +485,16 @@ void xgkick(Unit &u, std::uint32_t address) {
+@@ -482,7 +484,12 @@ void xgkick(Unit &u, std::uint32_t address) {
              std::memcpy(buffer + count * 16, qword(u, q), 16);
          done = eop;
      }
@@ -12063,43 +12079,21 @@ index e83b8c9..8a7dd7f 100644
 +    const auto &narrow = g_options.widescreen_2d_vu1;
 +    const bool narrow_2d = g_options.widescreen && u.n == 1 && !narrow.empty() && narrow.size() * 4 <= 16384u &&
 +                           std::memcmp(u.code, narrow.data(), narrow.size() * 4) == 0;
-+    if (g_captured && u.n == 1) {
-+        g_captured->emplace_back(buffer, buffer + static_cast<std::size_t>(count) * 16);
-+        return;
-+    }
 +    if (u.n == 1) ++g_kicks;
 +    gif::transfer(narrow_2d ? (1 | gif::kWidescreen2d) : 1, buffer, count);
  }
  
  // A VU branch that reads an integer register the instruction right before it
-@@ -800,6 +812,26 @@ void kick(int unit, std::uint32_t address) {
+@@ -800,6 +807,8 @@ void kick(int unit, std::uint32_t address) {
  }
  
  std::uint32_t top(int unit) { return g_top[unit]; }
 +
-+void save_vu1(Vu1State &s) {
-+    s.regs = g_vu1;
-+    s.top = g_top[1], s.itop = g_itop[1];
-+    std::memcpy(s.mem, g_vu1_mem, sizeof s.mem);
-+    std::memcpy(s.code, g_vu1_code, sizeof s.code);
-+}
-+
-+void load_vu1(const Vu1State &s) {
-+    g_vu1 = s.regs;
-+    g_top[1] = s.top, g_itop[1] = s.itop;
-+    std::memcpy(g_vu1_mem, s.mem, sizeof s.mem);
-+    if (std::memcmp(g_vu1_code, s.code, sizeof s.code) != 0) {
-+        std::memcpy(g_vu1_code, s.code, sizeof s.code);
-+        code_changed(1);
-+    }
-+}
-+
-+void capture_kicks(std::vector<std::vector<std::uint8_t>> *packets) { g_captured = packets; }
 +std::uint64_t kicks() { return g_kicks; }
  std::uint32_t itop(int unit) { return g_itop[unit]; }
  
  ProgramFn lookup(std::uint32_t address);
-@@ -896,13 +928,16 @@ bool g_chaining = false;
+@@ -896,13 +905,16 @@ bool g_chaining = false;
  std::int64_t g_chained = -1;
  std::uint64_t g_last_key = 0;
  
@@ -12117,7 +12111,7 @@ index e83b8c9..8a7dd7f 100644
          return;
      }
      if (g_chaining) {
-@@ -1132,12 +1167,143 @@ void run_fast(int n, std::uint32_t address) {
+@@ -1132,12 +1144,143 @@ void run_fast(int n, std::uint32_t address) {
      std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
  }
  
@@ -12262,7 +12256,7 @@ index e83b8c9..8a7dd7f 100644
      Vu0Regs &r = *u.regs;
      vuops::FlagPipe pipe;
 diff --git a/runtime/src/vu_micro.hpp b/runtime/src/vu_micro.hpp
-index 3143074..1a60dd4 100644
+index 3143074..df57c83 100644
 --- a/runtime/src/vu_micro.hpp
 +++ b/runtime/src/vu_micro.hpp
 @@ -3,6 +3,7 @@
@@ -12273,33 +12267,21 @@ index 3143074..1a60dd4 100644
  
  namespace ps2::state {
  class Stream;
-@@ -18,6 +19,20 @@ std::uint32_t tpc(int unit);
+@@ -18,6 +19,8 @@ std::uint32_t tpc(int unit);
  void set_tops(int unit, std::uint32_t top, std::uint32_t itop);
  void code_changed(int unit);
  Vu0Regs &regs(int unit);
-+// Frame interpolation (vif.cpp's replay): VU1 as a program sees it, to run a frame's VU1 work again on a
-+// copy and put the real VU1 back after.
-+struct Vu1State {
-+    Vu0Regs regs;
-+    std::uint32_t top = 0, itop = 0;
-+    std::uint8_t mem[16384];
-+    std::uint8_t code[16384];
-+};
-+void save_vu1(Vu1State &s);
-+void load_vu1(const Vu1State &s);
-+// While packets is set, what VU1 kicks goes there (one packet per XGKICK) instead of to the GIF. kicks():
-+// how many packets VU1 has kicked to the GIF so far (the GS counts them the same way: gs::begin_kick).
-+void capture_kicks(std::vector<std::vector<std::uint8_t>> *packets);
++// How many packets VU1 has kicked to the GIF so far (the GS counts them the same way: gs::begin_kick).
 +std::uint64_t kicks();
  std::uint64_t interpreted_calls();
  
  }
 diff --git a/tests/graphics_settings_test.cpp b/tests/graphics_settings_test.cpp
 new file mode 100644
-index 0000000..7f97d82
+index 0000000..0564fdc
 --- /dev/null
 +++ b/tests/graphics_settings_test.cpp
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,147 @@
 +// Tests the graphics settings file (settings.ini) shared by the launcher and the game: run the built
 +// graphics_settings_test; it exits 0 when every check passes and prints the first failure otherwise.
 +#include "ps2/graphics.hpp"
@@ -12355,6 +12337,7 @@ index 0000000..7f97d82
 +    g.native_renderer = true;
 +    g.resolution = 1080;
 +    g.frame_rate = 144;
++    g.smooth_textures = false;
 +    const std::string path = temp_file("graphics_round_trip.ini", "");
 +    ps2::save_graphics(path, g);
 +    const ps2::Graphics l = ps2::load_graphics(path);
@@ -12370,6 +12353,7 @@ index 0000000..7f97d82
 +    check(l.native_renderer, "round_trip: the native renderer");
 +    check(l.resolution == 1080, "round_trip: a direct resolution");
 +    check(l.frame_rate == 144, "round_trip: a frame rate of 144");
++    check(!l.smooth_textures, "round_trip: smooth textures off");
 +}
 +
 +void old_file() {
@@ -12379,9 +12363,10 @@ index 0000000..7f97d82
 +    check(l.fullscreen && !l.widescreen && l.scale == 3, "old_file: existing keys");
 +    check(l.api == d.api && l.vsync == d.vsync && l.fxaa == d.fxaa && l.bloom == d.bloom && l.gamma == d.gamma, "old_file: new keys at defaults");
 +    check(!l.third_person && l.camera_distance == d.camera_distance && l.camera_speed == d.camera_speed, "old_file: the original camera by default");
-+    check(!l.native_renderer, "old_file: the accurate renderer by default");
++    check(l.native_renderer, "old_file: the native renderer by default");
 +    check(l.resolution == 0, "old_file: the multiple, no direct resolution");
 +    check(l.frame_rate == 60, "old_file: the original 60 fps");
++    check(l.smooth_textures, "old_file: smooth textures on by default");
 +    ps2::save_graphics(path, l);
 +    check(read(path).find("iso=x\n") != std::string::npos, "old_file: save keeps iso");
 +    check(read(path).find("bloom_strength=") != std::string::npos, "old_file: save writes every key");
@@ -12397,7 +12382,8 @@ index 0000000..7f97d82
 +    check(ps2::load_graphics(temp_file("graphics_c7.ini", "camera_distance=50\n")).camera_distance == 400.0f, "clamps: camera_distance 50 -> 400");
 +    check(ps2::load_graphics(temp_file("graphics_c8.ini", "camera_speed=9\n")).camera_speed == 3.0f, "clamps: camera_speed 9 -> 3");
 +    check(ps2::Graphics{}.api == ps2::Api::vulkan, "defaults: Vulkan");
-+    check(!ps2::load_graphics(temp_file("graphics_c9.ini", "renderer=other\n")).native_renderer, "clamps: renderer other -> accurate");
++    check(ps2::load_graphics(temp_file("graphics_c9.ini", "renderer=other\n")).native_renderer, "clamps: renderer other -> native (the default)");
++    check(!ps2::load_graphics(temp_file("graphics_c9b.ini", "renderer=accurate\n")).native_renderer, "clamps: renderer accurate kept");
 +    check(ps2::load_graphics(temp_file("graphics_c10.ini", "resolution=1000\n")).resolution == 0, "clamps: resolution 1000 (not offered) -> the multiple");
 +    check(ps2::load_graphics(temp_file("graphics_c11.ini", "frame_rate=display\n")).frame_rate == 60, "clamps: frame_rate display -> 60");
 +    check(ps2::load_graphics(temp_file("graphics_c12.ini", "frame_rate=30\n")).frame_rate == 60, "clamps: frame_rate 30 -> 60");
@@ -13161,10 +13147,10 @@ index 0000000..fb6169e
 +}
 diff --git a/tests/native_texture_test.cpp b/tests/native_texture_test.cpp
 new file mode 100644
-index 0000000..506cbd9
+index 0000000..0b92725
 --- /dev/null
 +++ b/tests/native_texture_test.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,153 @@
 +// Tests the native renderer's texture and palette decoding (runtime/src/gs/native/texture.cpp) against GS
 +// memory written through the GS's own pixel layouts: run the built native_texture_test; it exits 0 when
 +// every check passes and prints each failure otherwise.
@@ -13289,9 +13275,25 @@ index 0000000..506cbd9
 +    }
 +}
 +
++void mips_halve_with_rounding() {
++    // 4 x 2: two 2 x 2 blocks; then 2 x 1, then 1 x 1 (a side at 1 stays 1).
++    const std::vector<std::uint32_t> rgba = {0x00000000u, 0x04040404u, 0x10101010u, 0x10101010u,
++                                             0x01010101u, 0x01010101u, 0x10101010u, 0x10101011u};
++    std::vector<std::vector<std::uint32_t>> levels;
++    mip_chain(rgba, 4, 2, levels);
++    check(levels.size() == 2, "4 x 2 has two smaller levels");
++    check(levels.size() == 2 && levels[0].size() == 2 && levels[0][0] == 0x02020202u, "a texel is its block's rounded average (6 / 4 -> 2)");
++    check(levels.size() == 2 && levels[0][1] == 0x10101010u, "16, 16, 16, 17 rounds to 16");
++    check(levels.size() == 2 && levels[1].size() == 1 && levels[1][0] == 0x09090909u, "2 x 1 averages its pair (2, 16 -> 9)");
++    std::vector<std::vector<std::uint32_t>> none;
++    mip_chain({0x12345678u}, 1, 1, none);
++    check(none.empty(), "1 x 1 has no smaller level");
++}
++
 +}  // namespace
 +
 +int main() {
++    mips_halve_with_rounding();
 +    raw_then_palette();
 +    t8_through_palette();
 +    t4_csa_offset();
@@ -13436,10 +13438,10 @@ index 0000000..eee2776
 +    sys.exit(1 if compare_dirs(args[0], args[1], tol) else 0)
 diff --git a/tests/render_scenes.py b/tests/render_scenes.py
 new file mode 100644
-index 0000000..ad98b2b
+index 0000000..d32e520
 --- /dev/null
 +++ b/tests/render_scenes.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,85 @@
 +"""Runs a list of scenes (save states, or boot) with the game and keeps 3 frames of each, for render_compare.py.
 +
 +    python render_scenes.py --exe <CastlevaniaLoI.exe> --scenes <folder> --out <dir>
@@ -13477,10 +13479,7 @@ index 0000000..ad98b2b
 +    env = dict(os.environ)
 +    env['PS2_FIXED_CLOCK'] = '1794139200'
 +    env['PS2_SCALE'] = str(args.scale)
-+    if args.renderer == 'native':
-+        env['PS2_RENDERER'] = 'native'
-+    else:
-+        env.pop('PS2_RENDERER', None)
++    env['PS2_RENDERER'] = args.renderer
 +    for kv in args.env:
 +        k, v = kv.split('=', 1)
 +        env[k] = v

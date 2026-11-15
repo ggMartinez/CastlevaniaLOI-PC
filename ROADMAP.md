@@ -22,9 +22,9 @@ Each part's percentage is an estimate of how much of the way to its native goal 
 | 5 | [Kernel threads](#5-kernel-threads) | EE kernel | Done | 100% |
 | 6 | [Sound](#6-sound) | SPU2, IOP | Done | 100% |
 | 7 | [VU0 microprograms](#7-vu0-microprograms) | VU0 | Done | 100% |
-| 8 | [Rendering](#8-rendering) | GS, VIF/GIF, VU1 output | In progress | 5% |
+| 8 | [Rendering](#8-rendering) | GS, VIF/GIF, VU1 output | In progress | 90% |
 
-Last updated: 2026-11-08.
+Last updated: 2026-11-14.
 
 ## Game code
 
@@ -175,28 +175,41 @@ compiled into `game.dll` on the player's PC.
 
 ## 8. Rendering
 
-**In progress, 70%.**
+**In progress, 90%.**
 
-- **Native renderer, working and experimental** (launcher: Renderer → Native): every draw as a real
-  Direct3D 12 or Vulkan draw, with render-to-texture, stencil shadows and the destination alpha test; within
-  44 dB of the accurate renderer in 7 of 9 test scenes, the rest right by eye. Left: removing the GS
-  emulation still running beside it (the speed gain), dithering, save states and live changes, widescreen
-  leftovers, a final review.
+- **Native renderer, the default** (launcher: Renderer → Native, or PS2-accurate): every draw as a real
+  Direct3D 12 or Vulkan draw, with render-to-texture, stencil shadows and the destination alpha test.
+  - **Matches PS2-accurate** within 44 dB in 6 of 9 test scenes, the same on Direct3D 12 and Vulkan. The
+    title, the map and the room entry are right by eye: rounding in scaled sprites and in blur chains.
+  - **The GS emulation no longer draws beside it**: it only follows uploads, so save states still hold
+    the textures. Village, at 4K: native takes 0.9 ms of GPU time per frame, down from 1.95 ms
+    (PS2-accurate at 5x: 5.9 ms). The CPU spends about 1.2 ms less per frame.
+  - **Save states** load across both renderers with the first frame complete. A state saved with native
+    holds its pictures in GS memory, so the first frame after loading one made at 4K is a soft upscale.
+  - **Resolution and widescreen change while playing**: the targets are made again at the next frame.
+  - **Smooth textures** option: mipmaps and 16x anisotropic filtering for filtered 3D textures; off, the
+    pictures are byte-identical to before.
+  - **Left out on purpose:** dithering (the targets keep full colour, as PS2-accurate's high colour does),
+    MSAA (the internal resolution already does better at 1440p and up), and a "precise depth" switch (the
+    game's depth is 16-bit integers, already exact).
+  - **Left:** the widescreen leftovers (the item message background, the map's side gaps, the room-entry
+    blur), a final review, and new corridor, arcade and cabin test states (lost on 2026-11-11).
 - **Frame interpolation, first version** (native renderer, Frame rate → Match display): the game stays at
   60 fps; at the display's refresh rate (read from the system) the last frame is replayed with each
   triangle moved part of the way from where it was the frame before. Triangles are paired between frames
   by their texture coordinates, so culling doesn't break it (about 90% of vertices pair while walking and
   attacking; the rest, and cuts, show as they are). A replay at the frame itself is byte-identical to it.
   About 140 pictures a second on a 144 Hz display at full game speed; it adds one game frame of delay.
-- **Engine-level frame interpolation, in progress**
-  ([docs/superpowers/specs/2026-11-12-engine-frame-interpolation-design.md](docs/superpowers/specs/2026-11-12-engine-frame-interpolation-design.md)):
-  in-between pictures from the game's own VU1 drawing code run again on matrices blended between frames
-  (the game logic is fixed-step and can't run faster). Phase 1 (VU1 input pairs 99.9% between frames) and
-  phase 2 (VU1's work run again on a copy redraws every frame byte-identically, in all test scenes; about
-  8.5 ms a picture) done. Phase 3: found that in-between pictures had never shown anything new in this game
-  (it copies its 3D onto the shown buffer at the start of the next frame), fixed; VU1's vertices now pair
-  exactly between frames through the microprogram calls they came from (median 98.9%), texture-coordinate
-  matching as the fallback. Waiting on a test at 144 Hz.
+- **Engine-level frame interpolation, done**
+  ([docs/superpowers/specs/2026-11-12-engine-frame-interpolation-design.md](docs/superpowers/specs/2026-11-12-engine-frame-interpolation-design.md)).
+  The game logic is fixed-step and can't run faster.
+  - In-between pictures had never shown anything new in this game, because it copies its 3D onto the
+    shown buffer at the start of the next frame. Fixed.
+  - VU1's vertices pair exactly between frames through the microprogram calls they came from (median 98.9%
+    while walking and fighting), with texture-coordinate matching as the fallback.
+  - Shadow volumes move only when they pair whole.
+  - The stats show the pictures shown per second.
+  - Tested at 144 Hz. Phase 2's checking tool (VU1's work run again on a copy) was removed after it.
 - **Native renderer:** design approved
   ([docs/superpowers/specs/2026-11-08-native-rendering-design.md](docs/superpowers/specs/2026-11-08-native-rendering-design.md)):
   the GS's input drawn as native GPU draws (wgpu: Direct3D 12 or Vulkan) into real render targets, the

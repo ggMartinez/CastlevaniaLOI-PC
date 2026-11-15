@@ -44,8 +44,16 @@ The launcher identifies the disc by its boot executable (`SLUS_207.33`, SHA-1
 5. Set the graphics options if you like, then **Play**. The same options can be changed while playing
    with **F10**:
    - graphics API: Vulkan (the default) or Direct3D 12, applied after a restart;
-   - internal resolution: 1x to 6x, labelled with the resolution each gives, from about 480p to about
-     2880p (5K). 5x is the first to reach 4K;
+   - renderer, applied after a restart: **Native** (the default) draws what the game sends the PS2's
+     graphics chip as ordinary GPU draws, at any resolution; **PS2-accurate** emulates that chip on the
+     GPU, as the port first did;
+   - internal resolution: 720p, 1080p, 1440p or 2160p (4K) with the native renderer; with PS2-accurate,
+     1x to 6x, labelled with the resolution each gives, from about 480p to about 2880p (5K; 5x is the
+     first to reach 4K). It changes while playing;
+   - frame rate (native renderer): 60, the game's own, or the display's refresh rate, with pictures in
+     between the game's frames (the game itself still runs at 60);
+   - smooth textures (native renderer): mipmaps and 16x anisotropic filtering, so floors and walls don't
+     shimmer or blur at an angle;
    - vsync;
    - aspect ratio: 4:3 or 16:9;
    - fullscreen;
