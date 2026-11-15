@@ -1,0 +1,891 @@
+diff --git a/host/graphics_ui.cpp b/host/graphics_ui.cpp
+new file mode 100644
+index 0000000..5916457
+--- /dev/null
++++ b/host/graphics_ui.cpp
+@@ -0,0 +1,214 @@
++#include "graphics_ui.hpp"
++
++#include "ps2/system.hpp"
++
++#include <SDL.h>
++#include <imgui.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <string>
++#include <vector>
++
++namespace ps2ui {
++
++namespace {
++
++// A switch with an optional strength slider under it while it's on.
++bool with_strength(const char *label, bool &on, float *strength, const char *id) {
++    bool changed = ImGui::Checkbox(label, &on);
++    if (on && strength) {
++        ImGui::Indent();
++        ImGui::PushID(id);
++        changed |= ImGui::SliderFloat("Strength", strength, 0.0f, 1.0f, "%.2f");
++        ImGui::PopID();
++        ImGui::Unindent();
++    }
++    return changed;
++}
++
++// The refresh rates the display (the one with the focused window, else the first) offers at its desktop
++// resolution, lowest first, and the one it is set to now (current; 0 if unknown). Looked up once a second.
++std::vector<int> refresh_rates(int &current) {
++    static std::vector<int> rates;
++    static int now_hz = 0;
++    static Uint64 asked = 0;
++    const Uint64 now = SDL_GetTicks64();
++    if (!asked || now - asked >= 1000) {
++        asked = now;
++        rates.clear();
++        SDL_Window *window = SDL_GetKeyboardFocus();
++        int display = window ? SDL_GetWindowDisplayIndex(window) : 0;
++        if (display < 0) display = 0;
++        SDL_DisplayMode desktop{};
++        if (SDL_GetDesktopDisplayMode(display, &desktop) == 0) {
++            now_hz = desktop.refresh_rate;
++            for (int i = 0, n = SDL_GetNumDisplayModes(display); i < n; ++i) {
++                SDL_DisplayMode m{};
++                if (SDL_GetDisplayMode(display, i, &m) == 0 && m.w == desktop.w && m.h == desktop.h && m.refresh_rate > 0 &&
++                    std::find(rates.begin(), rates.end(), m.refresh_rate) == rates.end())
++                    rates.push_back(m.refresh_rate);
++            }
++            if (now_hz > 0 && std::find(rates.begin(), rates.end(), now_hz) == rates.end()) rates.push_back(now_hz);
++        }
++        std::sort(rates.begin(), rates.end());
++    }
++    current = now_hz;
++    return rates;
++}
++
++}
++
++bool graphics_options(ps2::Graphics &g, bool in_game) {
++    bool changed = false;
++    const char *const apis[] = {"Direct3D 12", "Vulkan"};
++    int api = g.api == ps2::Api::vulkan ? 1 : 0;
++    if (ImGui::Combo(in_game ? "Graphics API (after restart)" : "Graphics API", &api, apis, 2)) {
++        g.api = api ? ps2::Api::vulkan : ps2::Api::d3d12;
++        changed = true;
++    }
++    // The renderer is chosen when the game starts.
++    const char *const renderers[] = {"PS2-accurate (emulated GS)", "Native"};
++    int renderer = g.native_renderer ? 1 : 0;
++    if (ImGui::Combo(in_game ? "Renderer (after restart)" : "Renderer", &renderer, renderers, 2)) {
++        g.native_renderer = renderer == 1;
++        changed = true;
++    }
++    // The accurate renderer: the multiples, then the direct resolutions (their width from the aspect ratio).
++    // The native renderer: the direct resolutions only; a multiple left in the settings becomes the nearest.
++    constexpr int kDirect = static_cast<int>(std::size(ps2::kResolutions));
++    if (g.native_renderer && !g.resolution) {
++        g.resolution = ps2::kResolutions[0];
++        for (const int lines : ps2::kResolutions)
++            if (std::abs(lines - 448 * g.scale) < std::abs(g.resolution - 448 * g.scale)) g.resolution = lines;
++        changed = true;
++    }
++    const int first = g.native_renderer ? 0 : 6;  // the first listed multiple-or-direct item's index
++    static char direct[kDirect][48];
++    const char *labels[6 + kDirect];
++    int count = 0, choice = g.scale - 1;
++    if (!g.native_renderer)
++        for (int i = 0; i < 6; ++i) labels[count++] = ps2::scale_label(i + 1);
++    for (int i = 0; i < kDirect; ++i) {
++        const int lines = ps2::kResolutions[i];
++        std::snprintf(direct[i], sizeof direct[i], "%s (%d x %d)", ps2::resolution_label(lines), lines * (g.widescreen ? 16 : 4) / (g.widescreen ? 9 : 3), lines);
++        if (g.resolution == lines) choice = count;
++        labels[count++] = direct[i];
++    }
++    // Both renderers change size while playing (from the next frame).
++    if (ImGui::Combo("Internal resolution", &choice, labels, count)) {
++        if (choice < first) g.scale = choice + 1, g.resolution = 0;
++        else g.resolution = ps2::kResolutions[choice - first];
++        changed = true;
++    }
++    if (g.resolution && !g.native_renderer) {
++        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++        ImGui::TextWrapped("The accurate renderer draws whole multiples only: %s, then scaled. The native renderer draws this size exactly.",
++                           ps2::scale_label(ps2::whole_scale(g)));
++        ImGui::PopStyleColor();
++    }
++    // Frame interpolation needs the native renderer: the game stays at 60 fps, pictures in between come at
++    // the display's refresh rate.
++    if (g.native_renderer) {
++        int current = 0;
++        const std::vector<int> hz = refresh_rates(current);
++        std::vector<int> rates = {60};
++        for (const int r : hz)
++            if (r > 60) rates.push_back(r);
++        if (std::find(rates.begin(), rates.end(), g.frame_rate) == rates.end()) rates.push_back(g.frame_rate);  // another display's
++        std::sort(rates.begin(), rates.end());
++        static std::vector<std::string> names;
++        names.clear();
++        for (const int r : rates) names.push_back(r == 60 ? "60 fps (original)" : std::to_string(r) + " fps");
++        std::vector<const char *> labels;
++        for (const std::string &n : names) labels.push_back(n.c_str());
++        int choice = static_cast<int>(std::find(rates.begin(), rates.end(), g.frame_rate) - rates.begin());
++        if (ImGui::Combo("Frame rate", &choice, labels.data(), static_cast<int>(labels.size()))) {
++            g.frame_rate = rates[static_cast<std::size_t>(choice)];
++            changed = true;
++        }
++        if (g.frame_rate > 60 && current && g.frame_rate != current) {
++            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++            if (g.frame_rate > current)
++                ImGui::TextWrapped("The display is set to %d Hz, so you'll get %d fps. Set it to %d Hz in Windows' display settings for the full rate.", current, current, g.frame_rate);
++            else
++                ImGui::TextWrapped("The display is set to %d Hz: %d fps on it won't be evenly spaced. Set it to %d Hz in Windows' display settings, or pick %d fps.", current, g.frame_rate,
++                                   g.frame_rate, current);
++            ImGui::PopStyleColor();
++        }
++        changed |= ImGui::Checkbox("Smooth textures", &g.smooth_textures);
++        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mipmaps and 16x anisotropic filtering: floors and walls don't shimmer or blur at an angle.");
++    }
++    changed |= ImGui::Checkbox("Vsync", &g.vsync);
++    int aspect = g.widescreen ? 1 : 0;
++    ImGui::TextUnformatted(in_game && !ps2::widescreen_live() ? "Aspect ratio (after restart)" : "Aspect ratio");
++    ImGui::SameLine();
++    changed |= ImGui::RadioButton("4:3", &aspect, 0);
++    ImGui::SameLine();
++    changed |= ImGui::RadioButton("16:9", &aspect, 1);
++    g.widescreen = aspect == 1;
++    changed |= ImGui::Checkbox("Fullscreen", &g.fullscreen);
++
++    ImGui::SeparatorText("Picture");
++    const char *const aa[] = {"Off", "FXAA"};
++    int fxaa = g.fxaa ? 1 : 0;
++    if (ImGui::Combo("Anti-aliasing", &fxaa, aa, 2)) {
++        g.fxaa = fxaa == 1;
++        changed = true;
++    }
++    const char *const upscale[] = {"Default", "FSR-style"};
++    int fsr = g.fsr ? 1 : 0;
++    if (ImGui::Combo("Upscaling filter", &fsr, upscale, 2)) {
++        g.fsr = fsr == 1;
++        changed = true;
++    }
++    changed |= with_strength("Sharpening", g.sharpen, &g.sharpen_strength, "sharpen");
++    changed |= with_strength("Bloom", g.bloom, &g.bloom_strength, "bloom");
++    if (ImGui::TreeNode("Colour")) {
++        changed |= ImGui::SliderFloat("Brightness", &g.brightness, -0.5f, 0.5f, "%.2f");
++        changed |= ImGui::SliderFloat("Contrast", &g.contrast, 0.5f, 1.5f, "%.2f");
++        changed |= ImGui::SliderFloat("Saturation", &g.saturation, 0.0f, 2.0f, "%.2f");
++        changed |= ImGui::SliderFloat("Gamma", &g.gamma, 0.5f, 2.0f, "%.2f");
++        if (ImGui::Button("Reset colour")) {
++            g.brightness = 0.0f;
++            g.contrast = g.saturation = g.gamma = 1.0f;
++            changed = true;
++        }
++        ImGui::TreePop();
++    }
++    changed |= ImGui::Checkbox("Debanding", &g.deband);
++    changed |= ImGui::Checkbox("CRT", &g.crt);
++    if (g.crt) {
++        ImGui::Indent();
++        changed |= ImGui::SliderFloat("Scanlines", &g.crt_scanlines, 0.0f, 1.0f, "%.2f");
++        changed |= ImGui::Checkbox("Curvature", &g.crt_curvature);
++        ImGui::Unindent();
++    }
++    changed |= with_strength("Vignette", g.vignette, &g.vignette_strength, "vignette");
++    changed |= with_strength("Film grain", g.grain, &g.grain_strength, "grain");
++
++    ImGui::SeparatorText("Camera");
++    const char *const cameras[] = {"Original", "Third person"};
++    int camera = g.third_person ? 1 : 0;
++    if (ImGui::Combo("Player camera", &camera, cameras, 2)) {
++        g.third_person = camera == 1;
++        changed = true;
++    }
++    if (g.third_person) {
++        ImGui::Indent();
++        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
++        ImGui::TextWrapped("The right stick turns it; R1 switches to the original camera and back (R2 still blocks).");
++        ImGui::PopStyleColor();
++        changed |= ImGui::SliderFloat("Distance", &g.camera_distance, 400.0f, 2000.0f, "%.0f");
++        changed |= ImGui::SliderFloat("Rotation speed", &g.camera_speed, 0.25f, 3.0f, "%.2fx");
++        changed |= ImGui::Checkbox("Invert X axis", &g.camera_invert_x);
++        ImGui::SameLine();
++        changed |= ImGui::Checkbox("Invert Y axis", &g.camera_invert_y);
++        ImGui::Unindent();
++    }
++    return changed;
++}
++
++}
+diff --git a/host/graphics_ui.hpp b/host/graphics_ui.hpp
+new file mode 100644
+index 0000000..b5dc0f7
+--- /dev/null
++++ b/host/graphics_ui.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include "ps2/graphics.hpp"
++
++namespace ps2ui {
++
++// The graphics options as Dear ImGui widgets, shared by the launcher and the in-game F10 menu so both
++// show the same choices with the same labels. in_game marks the options that apply only after a
++// restart there. Returns true when the player changed something.
++bool graphics_options(ps2::Graphics &g, bool in_game);
++
++}
+diff --git a/runtime/include/ps2/graphics.hpp b/runtime/include/ps2/graphics.hpp
+new file mode 100644
+index 0000000..07ae629
+--- /dev/null
++++ b/runtime/include/ps2/graphics.hpp
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <functional>
++#include <string>
++
++// The player's graphics settings, shared by the launcher and the game (settings.ini): the launcher edits
++// them, the game reads them at start (--settings) and its F10 menu changes them while playing.
++namespace ps2 {
++
++enum class Api { d3d12, vulkan };
++
++struct Graphics {
++    Api api = Api::vulkan;  // the proven path; Direct3D 12 is the newer, less played one
++    int scale = 1;  // 1..6
++    // A direct internal resolution, in lines (one of kResolutions), instead of the multiple; 0: the multiple.
++    int resolution = 0;
++    bool vsync = true, widescreen = false, fullscreen = false, fxaa = false, fsr = false;
++    bool sharpen = false, bloom = false, deband = false, crt = false, crt_curvature = false, vignette = false, grain = false;
++    float sharpen_strength = 0.5f, bloom_strength = 0.5f, crt_scanlines = 0.5f, vignette_strength = 0.5f, grain_strength = 0.3f;  // 0..1
++    float brightness = 0.0f, contrast = 1.0f, saturation = 1.0f, gamma = 1.0f;  // -0.5..0.5, 0.5..1.5, 0..2, 0.5..2
++    // The player camera: the game's own, or a third-person one the right stick turns (R1 switches
++    // between the two while playing).
++    bool third_person = false;
++    float camera_distance = 1000.0f;  // 400..2000, from the player
++    float camera_speed = 1.0f;        // 0.25..3
++    bool camera_invert_x = false, camera_invert_y = false;
++    // The renderer: the game's drawing as native GPU draws (the default), or the GS emulated on the GPU
++    // (PS2-accurate). Taken when the game starts.
++    bool native_renderer = true;
++    // Frame rate (native renderer), pictures per second: 60, the game's own, or more with in-between pictures
++    // (frame interpolation; the game still runs at 60). Offered: the display's refresh rates.
++    int frame_rate = 60;
++    // Smooth textures (native renderer): mipmaps and 16x anisotropic filtering for the game's filtered 3D
++    // textures, so they don't shimmer or blur at an angle. Off: sampled as the PS2 does.
++    bool smooth_textures = true;
++};
++
++// Missing keys keep their defaults and values out of range are clamped.
++Graphics load_graphics(const std::string &ini);
++// Rewrites the graphics keys and keeps every other line (the launcher's iso=).
++void save_graphics(const std::string &ini, const Graphics &g);
++// "1x (~480p)" to "6x (~2880p, 5K)": the game's 448 lines times the scale, named after the nearest
++// common resolution.
++const char *scale_label(int scale);
++// The direct resolutions offered, in lines; their width follows the aspect ratio (1080p: 1440 x 1080 at 4:3,
++// 1920 x 1080 at 16:9). The native renderer draws at exactly that size; the accurate one only draws at whole
++// multiples, so it takes the smallest that reaches it.
++constexpr int kResolutions[] = {720, 1080, 1440, 2160};
++const char *resolution_label(int lines);  // "1080p", "2160p (4K)"
++// The accurate renderer's multiple: the setting's, or the smallest reaching the direct resolution.
++int whole_scale(const Graphics &g);
++// The native renderer's scale across and down, from the game's 512 x 448 picture: the multiple on both, or
++// the direct resolution exactly.
++void native_scale(const Graphics &g, float &across, float &down);
++
++// The running game's settings: a copy, safe to take from any thread.
++Graphics graphics();
++// Applies a change while playing: every listener sees the old and the new settings.
++void set_graphics(const Graphics &g);
++void add_graphics_listener(std::function<void(const Graphics &before, const Graphics &now)> listener);
++// The settings file the game was started with (--settings), empty if none.
++std::string &graphics_file();
++
++}
+diff --git a/runtime/src/graphics.cpp b/runtime/src/graphics.cpp
+new file mode 100644
+index 0000000..47dd3b9
+--- /dev/null
++++ b/runtime/src/graphics.cpp
+@@ -0,0 +1,179 @@
++#include "ps2/graphics.hpp"
++
++#include <algorithm>
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <vector>
++
++namespace ps2 {
++
++namespace {
++
++std::mutex g_mutex;
++Graphics g_graphics;
++std::vector<std::function<void(const Graphics &, const Graphics &)>> g_listeners;
++
++// The graphics keys, in the order they're written.
++const char *const kKeys[] = {"api",         "scale",       "vsync",         "widescreen",    "fullscreen", "aa",         "upscale",
++                             "sharpen",     "sharpen_strength", "bloom",    "bloom_strength", "brightness", "contrast",  "saturation",
++                             "gamma",       "deband",      "crt",           "crt_scanlines", "crt_curvature", "vignette", "vignette_strength",
++                             "grain",       "grain_strength", "camera",      "camera_distance", "camera_speed", "camera_invert_x",
++                             "camera_invert_y", "renderer",    "resolution",  "frame_rate", "smooth_textures"};
++
++bool is_graphics_key(const std::string &k) {
++    return std::find_if(std::begin(kKeys), std::end(kKeys), [&](const char *g) { return k == g; }) != std::end(kKeys);
++}
++
++std::map<std::string, std::string> read_keys(const std::string &ini) {
++    std::map<std::string, std::string> keys;
++    std::ifstream in(ini);
++    std::string line;
++    while (std::getline(in, line)) {
++        if (!line.empty() && line.back() == '\r') line.pop_back();
++        if (const auto eq = line.find('='); eq != std::string::npos) keys[line.substr(0, eq)] = line.substr(eq + 1);
++    }
++    return keys;
++}
++
++}
++
++Graphics load_graphics(const std::string &ini) {
++    const auto keys = read_keys(ini);
++    Graphics g;
++    const auto text = [&](const char *k) -> const std::string * {
++        const auto it = keys.find(k);
++        return it == keys.end() ? nullptr : &it->second;
++    };
++    const auto flag = [&](const char *k, bool &v) {
++        if (const std::string *s = text(k)) v = *s == "1";
++    };
++    const auto number = [&](const char *k, float &v, float lo, float hi) {
++        if (const std::string *s = text(k)) v = std::clamp(std::strtof(s->c_str(), nullptr), lo, hi);
++    };
++    if (const std::string *s = text("api")) g.api = *s == "d3d12" ? Api::d3d12 : Api::vulkan;
++    if (const std::string *s = text("scale")) g.scale = std::clamp(std::atoi(s->c_str()), 1, 6);
++    flag("vsync", g.vsync);
++    flag("widescreen", g.widescreen);
++    flag("fullscreen", g.fullscreen);
++    if (const std::string *s = text("aa")) g.fxaa = *s == "fxaa";
++    if (const std::string *s = text("upscale")) g.fsr = *s == "fsr";
++    flag("sharpen", g.sharpen);
++    number("sharpen_strength", g.sharpen_strength, 0.0f, 1.0f);
++    flag("bloom", g.bloom);
++    number("bloom_strength", g.bloom_strength, 0.0f, 1.0f);
++    number("brightness", g.brightness, -0.5f, 0.5f);
++    number("contrast", g.contrast, 0.5f, 1.5f);
++    number("saturation", g.saturation, 0.0f, 2.0f);
++    number("gamma", g.gamma, 0.5f, 2.0f);
++    flag("deband", g.deband);
++    flag("crt", g.crt);
++    number("crt_scanlines", g.crt_scanlines, 0.0f, 1.0f);
++    flag("crt_curvature", g.crt_curvature);
++    flag("vignette", g.vignette);
++    number("vignette_strength", g.vignette_strength, 0.0f, 1.0f);
++    flag("grain", g.grain);
++    number("grain_strength", g.grain_strength, 0.0f, 1.0f);
++    if (const std::string *s = text("camera")) g.third_person = *s == "third_person";
++    number("camera_distance", g.camera_distance, 400.0f, 2000.0f);
++    number("camera_speed", g.camera_speed, 0.25f, 3.0f);
++    flag("camera_invert_x", g.camera_invert_x);
++    flag("camera_invert_y", g.camera_invert_y);
++    if (const std::string *s = text("renderer")) g.native_renderer = *s != "accurate";
++    flag("smooth_textures", g.smooth_textures);
++    if (const std::string *s = text("frame_rate")) g.frame_rate = std::clamp(std::atoi(s->c_str()), 60, 1000);
++    if (const std::string *s = text("resolution")) {
++        const int lines = std::atoi(s->c_str());
++        if (std::find(std::begin(kResolutions), std::end(kResolutions), lines) != std::end(kResolutions)) g.resolution = lines;
++    }
++    return g;
++}
++
++void save_graphics(const std::string &ini, const Graphics &g) {
++    std::vector<std::string> kept;
++    {
++        std::ifstream in(ini);
++        std::string line;
++        while (std::getline(in, line)) {
++            if (!line.empty() && line.back() == '\r') line.pop_back();
++            const auto eq = line.find('=');
++            if (eq == std::string::npos || !is_graphics_key(line.substr(0, eq))) kept.push_back(line);
++        }
++    }
++    std::ostringstream out;
++    for (const std::string &line : kept)
++        if (!line.empty()) out << line << "\n";
++    const auto b = [](bool v) { return v ? "1" : "0"; };
++    out << "api=" << (g.api == Api::vulkan ? "vulkan" : "d3d12") << "\nscale=" << g.scale << "\nvsync=" << b(g.vsync) << "\nwidescreen=" << b(g.widescreen)
++        << "\nfullscreen=" << b(g.fullscreen) << "\naa=" << (g.fxaa ? "fxaa" : "off") << "\nupscale=" << (g.fsr ? "fsr" : "default")
++        << "\nsharpen=" << b(g.sharpen) << "\nsharpen_strength=" << g.sharpen_strength << "\nbloom=" << b(g.bloom)
++        << "\nbloom_strength=" << g.bloom_strength << "\nbrightness=" << g.brightness << "\ncontrast=" << g.contrast << "\nsaturation=" << g.saturation
++        << "\ngamma=" << g.gamma << "\ndeband=" << b(g.deband) << "\ncrt=" << b(g.crt) << "\ncrt_scanlines=" << g.crt_scanlines
++        << "\ncrt_curvature=" << b(g.crt_curvature) << "\nvignette=" << b(g.vignette) << "\nvignette_strength=" << g.vignette_strength
++        << "\ngrain=" << b(g.grain) << "\ngrain_strength=" << g.grain_strength << "\ncamera=" << (g.third_person ? "third_person" : "original")
++        << "\ncamera_distance=" << g.camera_distance << "\ncamera_speed=" << g.camera_speed << "\ncamera_invert_x=" << b(g.camera_invert_x)
++        << "\ncamera_invert_y=" << b(g.camera_invert_y) << "\nrenderer=" << (g.native_renderer ? "native" : "accurate")
++        << "\nresolution=" << g.resolution << "\nframe_rate=" << g.frame_rate << "\nsmooth_textures=" << b(g.smooth_textures) << "\n";
++    std::ofstream(ini, std::ios::binary) << out.str();
++}
++
++const char *scale_label(int scale) {
++    static const char *const kLabels[] = {"1x (~480p)", "2x (~900p)", "3x (~1440p)", "4x (~1800p)", "5x (~2160p, 4K)", "6x (~2880p, 5K)"};
++    return kLabels[std::clamp(scale, 1, 6) - 1];
++}
++
++const char *resolution_label(int lines) {
++    switch (lines) {
++    case 720: return "720p";
++    case 1080: return "1080p";
++    case 1440: return "1440p";
++    case 2160: return "2160p (4K)";
++    default: return "";
++    }
++}
++
++int whole_scale(const Graphics &g) {
++    if (!g.resolution) return std::clamp(g.scale, 1, 6);
++    return std::clamp((g.resolution + 447) / 448, 1, 6);
++}
++
++void native_scale(const Graphics &g, float &across, float &down) {
++    if (!g.resolution) {
++        across = down = static_cast<float>(std::clamp(g.scale, 1, 6));
++        return;
++    }
++    const float lines = static_cast<float>(g.resolution);
++    down = lines / 448.0f;
++    across = lines * (g.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f) / 512.0f;
++}
++
++Graphics graphics() {
++    std::lock_guard lock(g_mutex);
++    return g_graphics;
++}
++
++void set_graphics(const Graphics &g) {
++    Graphics before;
++    std::vector<std::function<void(const Graphics &, const Graphics &)>> listeners;
++    {
++        std::lock_guard lock(g_mutex);
++        before = g_graphics;
++        g_graphics = g;
++        listeners = g_listeners;
++    }
++    for (const auto &l : listeners) l(before, g);
++}
++
++void add_graphics_listener(std::function<void(const Graphics &, const Graphics &)> listener) {
++    std::lock_guard lock(g_mutex);
++    g_listeners.push_back(std::move(listener));
++}
++
++std::string &graphics_file() {
++    static std::string path;
++    return path;
++}
++
++}
+diff --git a/runtime/src/gs/gpu/effects.wgsl b/runtime/src/gs/gpu/effects.wgsl
+new file mode 100644
+index 0000000..83339ad
+--- /dev/null
++++ b/runtime/src/gs/gpu/effects.wgsl
+@@ -0,0 +1,239 @@
++// Picture effects on the final picture (the player's graphics options), after blit.wgsl has drawn the
++// game picture into an offscreen texture the size of the window's picture area. Every effect is off
++// unless its flag is set; with all of them off, gpu.cpp skips this file entirely.
++//   easu: the FSR-style upscale, from the picture at its internal resolution to the window's size
++//   bright, blur_*: bloom's bright-pass and Gaussian blur rounds, at quarter size
++//   post: in this order, CRT curvature (it bends where everything is read), sharpening, bloom added back,
++//         colour, debanding, CRT scanlines and mask, vignette, film grain; written to the window
++
++struct Post {
++    flags: u32,   // 1 sharpen, 2 bloom, 4 colour, 8 deband, 16 CRT, 32 CRT curvature, 64 vignette, 128 grain
++    frame: u32,
++    out_w: f32,
++    out_h: f32,
++    sharpen: f32,
++    bloom: f32,
++    brightness: f32,
++    contrast: f32,
++    saturation: f32,
++    gamma: f32,
++    scanlines: f32,
++    vignette: f32,
++    grain: f32,
++    lines: f32,   // the game picture's lines (448), for the scanlines
++    pad0: f32,
++    pad1: f32,
++}
++
++@group(0) @binding(0) var source: texture_2d<f32>;
++@group(0) @binding(1) var glow: texture_2d<f32>;
++@group(0) @binding(2) var smp: sampler;
++@group(0) @binding(3) var<uniform> post: Post;
++
++struct VertexOut {
++    @builtin(position) position: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++}
++
++@vertex
++fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
++    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    var o: VertexOut;
++    o.position = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++    o.uv = vec2<f32>(p.x, 1.0 - p.y);
++    return o;
++}
++
++fn at(t: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(t, smp, uv, 0.0).rgb; }
++
++fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
++
++// Bloom's bright-pass, into a quarter-size buffer: the average of the 4x4 picture pixels under each texel
++// (four bilinear taps, so small lights don't flicker), kept by a soft knee from luma 0.25 to full at 0.75.
++// The game is dark: a high threshold left only flame cores, and the bloom barely showed.
++@fragment
++fn bright(in: VertexOut) -> @location(0) vec4<f32> {
++    let t = 1.0 / vec2<f32>(textureDimensions(source));
++    let c = (at(source, in.uv + vec2<f32>(-t.x, -t.y)) + at(source, in.uv + vec2<f32>(t.x, -t.y)) +
++             at(source, in.uv + vec2<f32>(-t.x, t.y)) + at(source, in.uv + vec2<f32>(t.x, t.y))) * 0.25;
++    let k = smoothstep(0.25, 0.75, luma(c));
++    return vec4<f32>(c * k, 1.0);
++}
++
++// A 9-tap Gaussian (sigma about 2 texels), one direction per pass. Bloom runs it three times, at a
++// one-, two- and four-texel step (blur_*, blur_wide_*, blur_wider_*): a glow with a sigma of about 9
++// quarter-size texels, about 2% of the picture's width.
++const kWeights = array<f32, 5>(0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
++
++@fragment
++fn blur_wide_h(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(2.0 / size.x, 0.0)), 1.0);
++}
++
++@fragment
++fn blur_wide_v(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(0.0, 2.0 / size.y)), 1.0);
++}
++
++@fragment
++fn blur_wider_h(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(4.0 / size.x, 0.0)), 1.0);
++}
++
++@fragment
++fn blur_wider_v(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(0.0, 4.0 / size.y)), 1.0);
++}
++
++fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec3<f32> {
++    var c = at(source, uv) * kWeights[0];
++    for (var k = 1; k < 5; k++) {
++        let d = dir * f32(k);
++        c += (at(source, uv + d) + at(source, uv - d)) * kWeights[k];
++    }
++    return c;
++}
++
++@fragment
++fn blur_h(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(1.0 / size.x, 0.0)), 1.0);
++}
++
++@fragment
++fn blur_v(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    return vec4<f32>(blur(in.uv, vec2<f32>(0.0, 1.0 / size.y)), 1.0);
++}
++
++// Contrast-adaptive sharpening (after AMD's published CAS idea): each pixel is pushed away from its four
++// neighbours' average, less where the neighbourhood already has strong contrast, so edges don't ring.
++fn sharpened(uv: vec2<f32>) -> vec3<f32> {
++    let t = 1.0 / vec2<f32>(post.out_w, post.out_h);
++    let c = at(source, uv);
++    let n = at(source, uv + vec2<f32>(0.0, -t.y));
++    let s = at(source, uv + vec2<f32>(0.0, t.y));
++    let e = at(source, uv + vec2<f32>(t.x, 0.0));
++    let w = at(source, uv + vec2<f32>(-t.x, 0.0));
++    let lo = min(c, min(min(n, s), min(e, w)));
++    let hi = max(c, max(max(n, s), max(e, w)));
++    let amp = sqrt(clamp(min(lo, 1.0 - hi) / max(hi, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0)));
++    let weight = -amp / mix(8.0, 5.0, post.sharpen);
++    return clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3<f32>(0.0), vec3<f32>(1.0));
++}
++
++// The FSR-style upscale, this port's own code after the published idea of FSR 1's EASU: 12 source pixels
++// around the output point, weighted by a Lanczos-like kernel that is stretched along the local edge
++// (so edges are smoothed along their length and stay sharp across it), and the result clamped to the
++// four nearest pixels' range so it can't ring.
++fn texel(p: vec2<i32>) -> vec3<f32> {
++    let size = vec2<i32>(textureDimensions(source));
++    return textureLoad(source, clamp(p, vec2<i32>(0), size - 1), 0).rgb;
++}
++
++fn kernel(d2: f32, lobe: f32) -> f32 {
++    let x = min(d2, 1.0 / lobe);  // past 1/lobe the window would rise into a second, wrong lobe
++    let a = 0.4 * x - 1.0;
++    let b = lobe * x - 1.0;
++    return (1.5625 * a * a - 0.5625) * (b * b);
++}
++
++@fragment
++fn easu(in: VertexOut) -> @location(0) vec4<f32> {
++    let size = vec2<f32>(textureDimensions(source));
++    let p = in.uv * size - 0.5;
++    let base = floor(p);
++    let f = p - base;
++    let b = vec2<i32>(base);
++    let c00 = texel(b);
++    let c10 = texel(b + vec2<i32>(1, 0));
++    let c01 = texel(b + vec2<i32>(0, 1));
++    let c11 = texel(b + vec2<i32>(1, 1));
++    let l00 = luma(c00);
++    let l10 = luma(c10);
++    let l01 = luma(c01);
++    let l11 = luma(c11);
++    var dir = vec2<f32>((l10 - l00) + (l11 - l01), (l01 - l00) + (l11 - l10));
++    let strength = length(dir);
++    dir = select(vec2<f32>(1.0, 0.0), dir / max(strength, 1e-6), strength > 1e-5);
++    let edge = clamp(strength * 4.0, 0.0, 1.0);
++    let stretch = 1.0 + edge;        // longer along the edge where there is one
++    let lobe = 0.5 - 0.25 * edge;    // a wider lobe (softer) on flat areas, sharper on edges
++    var sum = vec3<f32>(0.0);
++    var weight = 0.0;
++    for (var y = -1; y <= 2; y++) {
++        for (var x = -1; x <= 2; x++) {
++            if ((x == -1 || x == 2) && (y == -1 || y == 2)) { continue; }  // 12 taps: no corners
++            let o = vec2<f32>(f32(x), f32(y)) - f;
++            let r = vec2<f32>(dot(o, dir), dot(o, vec2<f32>(-dir.y, dir.x)) / stretch);
++            let w = kernel(dot(r, r), lobe);
++            sum += texel(b + vec2<i32>(x, y)) * w;
++            weight += w;
++        }
++    }
++    let lo = min(min(c00, c10), min(c01, c11));
++    let hi = max(max(c00, c10), max(c01, c11));
++    return vec4<f32>(clamp(sum / max(weight, 1e-5), lo, hi), 1.0);
++}
++
++fn hash(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453); }
++
++// Debanding: where four samples 16 pixels around are all within 1.5/255 of this pixel, the area is a
++// gradient that 8 bits cut into bands, so the pixel takes their average; then a little dither.
++fn debanded(uv: vec2<f32>, pixel: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
++    let centre = at(source, uv);
++    let r = 16.0 / vec2<f32>(post.out_w, post.out_h) * (0.5 + 0.5 * hash(pixel + 1.7));
++    let a = hash(pixel) * 6.2831853;
++    var sum = vec3<f32>(0.0);
++    var smooth_area = true;
++    for (var k = 0; k < 4; k++) {
++        let angle = a + f32(k) * 1.5707963;
++        let s = at(source, uv + vec2<f32>(cos(angle), sin(angle)) * r);
++        smooth_area = smooth_area && all(abs(s - centre) < vec3<f32>(1.5 / 255.0));
++        sum += s;
++    }
++    var out = c;
++    if (smooth_area) { out = c + (sum * 0.25 - centre); }
++    return out + (hash(pixel + 3.1) - 0.5) / 255.0;
++}
++
++@fragment
++fn fs_post(in: VertexOut) -> @location(0) vec4<f32> {
++    var uv = in.uv;
++    if ((post.flags & 32u) != 0u) {
++        // CRT curvature: a gentle barrel (0.03); outside the bent picture is black.
++        let cc = uv * 2.0 - 1.0;
++        uv = cc * (1.0 + 0.03 * dot(cc, cc)) * 0.5 + 0.5;
++        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
++    }
++    var c = at(source, uv);
++    if ((post.flags & 1u) != 0u) { c = sharpened(uv); }
++    if ((post.flags & 2u) != 0u) { c = c + at(glow, uv) * (2.5 * post.bloom); }
++    if ((post.flags & 4u) != 0u) {
++        c = (c - 0.5) * post.contrast + 0.5 + post.brightness;
++        c = mix(vec3<f32>(luma(c)), c, post.saturation);
++        c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / post.gamma));
++    }
++    if ((post.flags & 8u) != 0u) { c = debanded(uv, in.position.xy, c); }
++    if ((post.flags & 16u) != 0u) {
++        // Scanlines at the game's own lines, then an aperture-grille mask by output column.
++        let row = fract(uv.y * post.lines);
++        let scan = mix(1.0, 0.55 + 0.45 * sin(row * 3.14159265), post.scanlines);
++        let column = u32(in.position.x) % 3u;
++        var mask = vec3<f32>(0.85);
++        mask[column] = 1.0;
++        c = c * scan * mix(vec3<f32>(1.0), mask, 0.5 * post.scanlines) * (1.0 + 0.25 * post.scanlines);
++    }
++    if ((post.flags & 64u) != 0u) {
++        let d = distance(uv, vec2<f32>(0.5)) * 1.4142136;
++        c = c * (1.0 - post.vignette * smoothstep(0.4, 1.0, d));
++    }
++    if ((post.flags & 128u) != 0u) {
++        c = c + (hash(in.position.xy + f32(post.frame % 4096u) * 7.31) - 0.5) * 0.12 * post.grain;
++    }
++    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
++}
+diff --git a/tests/graphics_settings_test.cpp b/tests/graphics_settings_test.cpp
+new file mode 100644
+index 0000000..0564fdc
+--- /dev/null
++++ b/tests/graphics_settings_test.cpp
+@@ -0,0 +1,147 @@
++// Tests the graphics settings file (settings.ini) shared by the launcher and the game: run the built
++// graphics_settings_test; it exits 0 when every check passes and prints the first failure otherwise.
++#include "ps2/graphics.hpp"
++
++#include <cmath>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++namespace {
++
++int g_failures = 0;
++
++void check(bool ok, const char *what) {
++    if (ok) return;
++    std::fprintf(stderr, "FAIL: %s\n", what);
++    ++g_failures;
++}
++
++std::string temp_file(const char *name, const std::string &text) {
++    const std::string path = (std::filesystem::temp_directory_path() / name).string();
++    std::ofstream(path, std::ios::binary) << text;
++    return path;
++}
++
++std::string read(const std::string &path) {
++    std::ifstream in(path, std::ios::binary);
++    std::stringstream s;
++    s << in.rdbuf();
++    return s.str();
++}
++
++void round_trip() {
++    ps2::Graphics g;
++    g.api = ps2::Api::vulkan;
++    g.scale = 5;
++    g.vsync = false;
++    g.widescreen = g.fullscreen = g.fxaa = g.fsr = g.sharpen = g.bloom = g.deband = g.crt = g.crt_curvature = g.vignette = g.grain = true;
++    g.sharpen_strength = 0.25f;
++    g.bloom_strength = 0.75f;
++    g.crt_scanlines = 0.8f;
++    g.vignette_strength = 0.1f;
++    g.grain_strength = 0.9f;
++    g.brightness = -0.2f;
++    g.contrast = 1.3f;
++    g.saturation = 0.4f;
++    g.gamma = 1.8f;
++    g.third_person = g.camera_invert_x = g.camera_invert_y = true;
++    g.camera_distance = 1250.0f;
++    g.camera_speed = 2.5f;
++    g.native_renderer = true;
++    g.resolution = 1080;
++    g.frame_rate = 144;
++    g.smooth_textures = false;
++    const std::string path = temp_file("graphics_round_trip.ini", "");
++    ps2::save_graphics(path, g);
++    const ps2::Graphics l = ps2::load_graphics(path);
++    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
++    check(l.api == ps2::Api::vulkan && l.scale == 5 && !l.vsync, "round_trip: api, scale, vsync");
++    check(l.widescreen && l.fullscreen && l.fxaa && l.fsr && l.sharpen && l.bloom && l.deband && l.crt && l.crt_curvature && l.vignette && l.grain,
++          "round_trip: switches");
++    check(near(l.sharpen_strength, 0.25f) && near(l.bloom_strength, 0.75f) && near(l.crt_scanlines, 0.8f) && near(l.vignette_strength, 0.1f) &&
++              near(l.grain_strength, 0.9f),
++          "round_trip: strengths");
++    check(near(l.brightness, -0.2f) && near(l.contrast, 1.3f) && near(l.saturation, 0.4f) && near(l.gamma, 1.8f), "round_trip: colour");
++    check(l.third_person && l.camera_invert_x && l.camera_invert_y && near(l.camera_distance, 1250.0f) && near(l.camera_speed, 2.5f), "round_trip: camera");
++    check(l.native_renderer, "round_trip: the native renderer");
++    check(l.resolution == 1080, "round_trip: a direct resolution");
++    check(l.frame_rate == 144, "round_trip: a frame rate of 144");
++    check(!l.smooth_textures, "round_trip: smooth textures off");
++}
++
++void old_file() {
++    const std::string path = temp_file("graphics_old.ini", "iso=x\nfullscreen=1\nwidescreen=0\nscale=3\n");
++    const ps2::Graphics l = ps2::load_graphics(path);
++    const ps2::Graphics d;
++    check(l.fullscreen && !l.widescreen && l.scale == 3, "old_file: existing keys");
++    check(l.api == d.api && l.vsync == d.vsync && l.fxaa == d.fxaa && l.bloom == d.bloom && l.gamma == d.gamma, "old_file: new keys at defaults");
++    check(!l.third_person && l.camera_distance == d.camera_distance && l.camera_speed == d.camera_speed, "old_file: the original camera by default");
++    check(l.native_renderer, "old_file: the native renderer by default");
++    check(l.resolution == 0, "old_file: the multiple, no direct resolution");
++    check(l.frame_rate == 60, "old_file: the original 60 fps");
++    check(l.smooth_textures, "old_file: smooth textures on by default");
++    ps2::save_graphics(path, l);
++    check(read(path).find("iso=x\n") != std::string::npos, "old_file: save keeps iso");
++    check(read(path).find("bloom_strength=") != std::string::npos, "old_file: save writes every key");
++}
++
++void clamps() {
++    check(ps2::load_graphics(temp_file("graphics_c1.ini", "scale=9\n")).scale == 6, "clamps: scale 9 -> 6");
++    check(ps2::load_graphics(temp_file("graphics_c2.ini", "scale=0\n")).scale == 1, "clamps: scale 0 -> 1");
++    check(ps2::load_graphics(temp_file("graphics_c3.ini", "bloom_strength=7\n")).bloom_strength == 1.0f, "clamps: bloom_strength 7 -> 1");
++    check(ps2::load_graphics(temp_file("graphics_c4.ini", "gamma=9\n")).gamma == 2.0f, "clamps: gamma 9 -> 2");
++    check(ps2::load_graphics(temp_file("graphics_c5.ini", "api=metal\n")).api == ps2::Api::vulkan, "clamps: api metal -> vulkan (the default)");
++    check(ps2::load_graphics(temp_file("graphics_c6.ini", "api=d3d12\n")).api == ps2::Api::d3d12, "clamps: api d3d12 kept");
++    check(ps2::load_graphics(temp_file("graphics_c7.ini", "camera_distance=50\n")).camera_distance == 400.0f, "clamps: camera_distance 50 -> 400");
++    check(ps2::load_graphics(temp_file("graphics_c8.ini", "camera_speed=9\n")).camera_speed == 3.0f, "clamps: camera_speed 9 -> 3");
++    check(ps2::Graphics{}.api == ps2::Api::vulkan, "defaults: Vulkan");
++    check(ps2::load_graphics(temp_file("graphics_c9.ini", "renderer=other\n")).native_renderer, "clamps: renderer other -> native (the default)");
++    check(!ps2::load_graphics(temp_file("graphics_c9b.ini", "renderer=accurate\n")).native_renderer, "clamps: renderer accurate kept");
++    check(ps2::load_graphics(temp_file("graphics_c10.ini", "resolution=1000\n")).resolution == 0, "clamps: resolution 1000 (not offered) -> the multiple");
++    check(ps2::load_graphics(temp_file("graphics_c11.ini", "frame_rate=display\n")).frame_rate == 60, "clamps: frame_rate display -> 60");
++    check(ps2::load_graphics(temp_file("graphics_c12.ini", "frame_rate=30\n")).frame_rate == 60, "clamps: frame_rate 30 -> 60");
++}
++
++void resolutions() {
++    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
++    ps2::Graphics g;
++    g.scale = 2;
++    check(ps2::whole_scale(g) == 2, "resolutions: no direct one, the multiple");
++    float across = 0, down = 0;
++    ps2::native_scale(g, across, down);
++    check(across == 2.0f && down == 2.0f, "resolutions: native at the multiple");
++    const int lines[] = {720, 1080, 1440, 2160}, whole[] = {2, 3, 4, 5};
++    for (int i = 0; i < 4; ++i) {
++        g.resolution = lines[i];
++        check(ps2::whole_scale(g) == whole[i], "resolutions: the accurate renderer at the smallest multiple reaching it");
++    }
++    g.resolution = 1080;
++    ps2::native_scale(g, across, down);
++    check(near(across * 512.0f, 1440.0f) && near(down * 448.0f, 1080.0f), "resolutions: 1080p at 4:3 is 1440 x 1080");
++    g.widescreen = true;
++    ps2::native_scale(g, across, down);
++    check(near(across * 512.0f, 1920.0f) && near(down * 448.0f, 1080.0f), "resolutions: 1080p at 16:9 is 1920 x 1080");
++    check(std::string(ps2::resolution_label(1080)) == "1080p", "resolutions: label 1080p");
++    check(std::string(ps2::resolution_label(2160)) == "2160p (4K)", "resolutions: label 4K");
++}
++
++void labels() {
++    check(std::string(ps2::scale_label(1)) == "1x (~480p)", "labels: 1x");
++    check(std::string(ps2::scale_label(5)) == "5x (~2160p, 4K)", "labels: 5x");
++    check(std::string(ps2::scale_label(6)) == "6x (~2880p, 5K)", "labels: 6x");
++}
++
++}
++
++int main() {
++    round_trip();
++    old_file();
++    clamps();
++    labels();
++    resolutions();
++    if (!g_failures) std::printf("graphics settings: all checks passed\n");
++    return g_failures ? 1 : 0;
++}

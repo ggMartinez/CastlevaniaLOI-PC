@@ -2,7 +2,7 @@
 rem A build from nothing, as a fresh clone gets it: deletes tools\ and output\ (the downloaded
 rem tools, ps2-web-recomp's checkout, every build and what testing left in output\debug: game.dll,
 rem saves, settings) and runs build.bat, which fetches and builds everything again.
-rem It stops first if tools\ps2-web-recomp has changes not saved into src\patches\ps2-web-recomp.patch.
+rem It stops first if tools\ps2-web-recomp has changes not saved into the patches in src\patches.
 setlocal
 set "ROOT=%~dp0"
 set "ROOT=%ROOT:~0,-1%"

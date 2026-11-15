@@ -187,7 +187,7 @@ build.bat
 | Script | What it makes |
 |---|---|
 | `build.bat` | A developer build in `output\debug\CastlevaniaLoI`: optimized, with `.pdb` debug files (Visual Studio and WinDbg show function names and source lines) and a console window with the logs. Rebuilding keeps what testing left there (`game.dll`, saves, settings). |
-| `clean-build.bat` | `build.bat` from nothing, as a fresh clone gets it: deletes `tools\` and `output\` first (game.dll, saves and settings in `output\debug` go too). It stops if `tools\ps2-web-recomp` has changes not saved into the patch. |
+| `clean-build.bat` | `build.bat` from nothing, as a fresh clone gets it: deletes `tools\` and `output\` first (game.dll, saves and settings in `output\debug` go too). It stops if `tools\ps2-web-recomp` has changes not saved into the patches. |
 | `release.bat [version]` | A clean build for the Releases page: `output\release\CastlevaniaLoI-<version>-win64.zip`. |
 
 Run `output\debug\CastlevaniaLoI\CastlevaniaLoI.exe` and use the launcher as a player would.
@@ -205,23 +205,28 @@ versions, checking each download against its SHA-256:
 | `tools\SDL2` | SDL 2.32.10: window, input, sound |
 | `tools\imgui` | Dear ImGui v1.93.0: the launcher's interface and the in-game F10 menu |
 | `tools\dxc` | DirectX Shader Compiler v1.9.2609: compiles the renderer's shaders on Direct3D 12 (`dxcompiler.dll` ships beside the executable) |
-| `tools\ps2-web-recomp` | ps2-web-recomp, cloned at commit `e026b97`, with `src\patches\ps2-web-recomp.patch` applied |
+| `tools\ps2-web-recomp` | ps2-web-recomp, cloned at commit `e026b97`, with the patches in `src\patches` applied |
 
 A folder already there is left alone; delete it to fetch it again.
 
 ### Changing the recompiler or the runtime
 
-The code in `tools\ps2-web-recomp` is upstream's plus this port's patch. That patch adds the
-Windows window and GPU surface, the MinGW build, the runner / `game.dll` split and the launcher
-hook-up. To change it:
+The code in `tools\ps2-web-recomp` is upstream's plus this port's changes, kept as one patch per part
+of the port in `src\patches`: `build`, `game-code`, `iop`, `memory-card`, `controller`, `disc`,
+`sound`, `camera`, `graphics-options`, `rendering` (the GS emulated on the GPU), `rendering-native`,
+`ee-core` and `windows` (the window, menu and launcher hook-up). `src\patches\domains.txt` says which
+file goes in which patch; a whole file goes to one, so a file that serves several parts sits in its
+main one. The patches touch different files, so they apply in any order. To change the code:
 
 1. Edit files in `tools\ps2-web-recomp` and build with `build.bat`.
-2. Save the changes into the patch: `powershell -File src\scripts\update-patch.ps1`
-3. Commit `src\patches\ps2-web-recomp.patch`.
+2. Save the changes into the patches: `powershell -File src\scripts\update-patch.ps1`. It lists
+   each patch; a new file that `domains.txt` doesn't place goes to `other.patch`, and the script
+   says so (add a line for it).
+3. Commit `src\patches`.
 
-If a `git pull` brings a different patch, the build stops and asks you to delete
-`tools\ps2-web-recomp`, so that it is fetched again with the new patch. It never overwrites code
-that has not been saved into the patch.
+If a `git pull` brings different patches, the build stops and asks you to delete
+`tools\ps2-web-recomp`, so that it is fetched again with the new patches. It never overwrites code
+that has not been saved into the patches.
 
 ### Finding more of the game's code
 
@@ -248,7 +253,7 @@ build.bat, clean-build.bat, release.bat
 ROADMAP.md               what runs natively and what is still emulated, part by part
 src\launcher\            the launcher and the game builder (launcher.cpp, builder.cpp)
 src\config\              what the port knows about the disc: hash, entry points, VU recipes, code patches
-src\patches\             this port's changes to ps2-web-recomp
+src\patches\             this port's changes to ps2-web-recomp, one patch per part (domains.txt)
 src\scripts\             compile.cmd, assemble.ps1, fetch-tools.ps1, update-patch.ps1, explore.ps1
 src\cmake\               the CMake toolchain file for llvm-mingw
 tools\                   downloaded tools and libraries (not in git)

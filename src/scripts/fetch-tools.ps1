@@ -1,6 +1,6 @@
 # Puts every external tool and library the build uses into tools\ (ignored by git), each at a
 # pinned version: the archives are checked against their SHA-256, and ps2-web-recomp is cloned at
-# a fixed commit with this port's changes (src\patches\ps2-web-recomp.patch) applied on top.
+# a fixed commit with this port's changes (the patches in src\patches) applied on top.
 # A folder already in tools\ is left alone; delete it to fetch it again. build.bat and release.bat
 # run this first. None of these are needed to play: the release carries the part of llvm-mingw
 # the launcher uses to build game.dll.
@@ -69,21 +69,22 @@ foreach ($a in $archives) {
 if (Test-Path $cache) { Remove-Item $cache -Recurse -Force }
 
 $recomp = Join-Path $tools "ps2-web-recomp"
-$patch = Join-Path $root "src\patches\ps2-web-recomp.patch"
-$patchHash = (Get-FileHash $patch -Algorithm SHA256).Hash
+$patches = Join-Path $root "src\patches"
+. (Join-Path $PSScriptRoot "patches.ps1")
+$patchHash = Get-PatchSetHash $patches
 $stamp = Join-Path $recomp ".git\castlevania-patch.sha256"   # inside .git: not part of the code
 if (-not (Test-Path $recomp)) {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git is needed to fetch ps2-web-recomp: https://git-scm.com/download/win" }
-    "== Cloning ps2-web-recomp at $($recompCommit.Substring(0, 7)) and applying src\patches\ps2-web-recomp.patch"
+    "== Cloning ps2-web-recomp at $($recompCommit.Substring(0, 7)) and applying the patches in src\patches"
     Invoke-Native git init -q $recomp
     Invoke-Native git -C $recomp config core.autocrlf false
     Invoke-Native git -C $recomp remote add origin $recompUrl
     Invoke-Native git -C $recomp fetch -q --depth 1 origin $recompCommit
     Invoke-Native git -C $recomp checkout -q FETCH_HEAD
-    Invoke-Native git -C $recomp apply --whitespace=nowarn $patch
+    foreach ($p in Get-PatchFiles $patches) { Invoke-Native git -C $recomp apply --whitespace=nowarn $p.FullName }
     Set-Content -Encoding ascii $stamp $patchHash
 } elseif (-not (Test-Path $stamp) -or (Get-Content $stamp) -ne $patchHash) {
-    throw ("src\patches\ps2-web-recomp.patch is not the one tools\ps2-web-recomp was made with. If you changed " +
-           "code there, save it first (src\scripts\update-patch.ps1 overwrites the patch with it); then delete " +
-           "tools\ps2-web-recomp and build again to fetch it with the current patch.")
+    throw ("The patches in src\patches are not the ones tools\ps2-web-recomp was made with. If you changed " +
+           "code there, save it first (src\scripts\update-patch.ps1 overwrites the patches with it); then delete " +
+           "tools\ps2-web-recomp and build again to fetch it with the current patches.")
 }

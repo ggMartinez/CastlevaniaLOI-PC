@@ -1,0 +1,393 @@
+diff --git a/recomp/codegen.cpp b/recomp/codegen.cpp
+index 47079a1..d6f5d91 100644
+--- a/recomp/codegen.cpp
++++ b/recomp/codegen.cpp
+@@ -217,7 +217,7 @@ private:
+             const Insn i = at(a);
+             const Flow fl = flow(i.op);
+             if (fl == Flow::None) {
+-                simple(i);
++                emit_simple(i);
+                 ++pending_;
+                 falls = true;
+             } else if (i.op == Eret) {
+@@ -307,7 +307,7 @@ private:
+             return std::format("stop(c, {}, \"unsupported delay slot\"); return;", pc(ds.pc));
+         std::string text;
+         capture_ = &text;
+-        simple(ds);
++        emit_simple(ds);
+         capture_ = nullptr;
+         return text;
+     }
+@@ -405,6 +405,23 @@ private:
+ 
+     std::string bcv(const Insn &i) { return std::format("{}.w[{}]", vf(i.ft()), i.bc()); }
+ 
++    // simple(), or for a code patch both versions behind the runtime's switch.
++    void emit_simple(const Insn &i) {
++        const auto it = options_.code_patches.find(i.pc);
++        if (it == options_.code_patches.end()) {
++            simple(i);
++            return;
++        }
++        std::string *const outer = capture_;
++        std::string on, off;
++        capture_ = &on;
++        simple(decode(it->second.word, i.pc));
++        capture_ = &off;
++        simple(i);
++        capture_ = outer;
++        line(std::format("if (ps2::code_patch_on({}u)) {{ {}}} else {{ {}}}", it->second.flag, on, off));
++    }
++
+     void simple(const Insn &i) {
+         const std::uint32_t rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
+         const std::uint32_t fsf = (i.word >> 21) & 3u, ftf = (i.word >> 23) & 3u;
+diff --git a/recomp/codegen.hpp b/recomp/codegen.hpp
+index e54ee19..a2678c1 100644
+--- a/recomp/codegen.hpp
++++ b/recomp/codegen.hpp
+@@ -5,6 +5,7 @@
+ #include "snr2.hpp"
+ 
+ #include <cstdint>
++#include <map>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -12,10 +13,19 @@
+ 
+ namespace recomp {
+ 
++// An instruction the game's code can have replaced at run time (a PCSX2-style code patch, which
++// a translated program cannot take by writing memory): both versions are emitted, and the one
++// that runs is chosen by the runtime's switch for `flag` (see ps2::code_patch_on).
++struct CodePatch {
++    std::uint32_t word;
++    std::uint32_t flag;
++};
++
+ struct CodegenOptions {
+     std::string output;
+     std::uint32_t unit_bits = 14;
+     std::set<std::uint32_t> probes;
++    std::map<std::uint32_t, CodePatch> code_patches;
+ };
+ 
+ struct Translation {
+diff --git a/recomp/main.cpp b/recomp/main.cpp
+index 52faafe..3607b9a 100644
+--- a/recomp/main.cpp
++++ b/recomp/main.cpp
+@@ -9,10 +9,13 @@
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
++#include <format>
+ #include <fstream>
+ #include <iterator>
+ #include <map>
+ #include <set>
++#include <sstream>
++#include <stdexcept>
+ #include <string>
+ #include <vector>
+ 
+@@ -151,15 +154,45 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> checks_for_window(const Snr
+ }
+ 
+ int usage() {
+-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--out dir] [--stats]\n");
++    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--code-patches file] [--out dir] [--stats]\n");
+     return 2;
+ }
+ 
+ }
+ 
++// Code patches: "name address original replacement" per line (hex words), # comments. The
++// original must be what the executable has there, and both must be plain instructions (no
++// branch or jump), so that either can be emitted in place, delay slots included.
++std::map<std::uint32_t, CodePatch> read_code_patches(const std::string &path, const Image &image, const Program &program) {
++    static const char *const kFlags[] = {"widescreen"};  // ps2::code_patch_on's bits, in order
++    std::ifstream in(path);
++    if (!in) throw std::runtime_error("cannot read " + path);
++    std::map<std::uint32_t, CodePatch> out;
++    std::string line;
++    while (std::getline(in, line)) {
++        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
++        std::istringstream words(line);
++        std::string name;
++        std::uint32_t address = 0, original = 0, replacement = 0;
++        if (!(words >> name)) continue;
++        if (!(words >> std::hex >> address >> original >> replacement)) throw std::runtime_error("bad code patch line: " + line);
++        std::uint32_t flag = 0;
++        while (flag < std::size(kFlags) && name != kFlags[flag]) ++flag;
++        if (flag == std::size(kFlags)) throw std::runtime_error("unknown code patch switch " + name);
++        const auto word = image.word(address);
++        if (!word || *word != original || !program.is_code(address))
++            throw std::runtime_error(std::format("code patch at 0x{:08X}: the executable has no such instruction there", address));
++        if (flow(decode(original, address).op) != Flow::None || flow(decode(replacement, address).op) != Flow::None)
++            throw std::runtime_error(std::format("code patch at 0x{:08X}: only plain instructions can be patched", address));
++        if (replacement != original) out[address] = CodePatch{replacement, flag};
++    }
++    std::printf("%zu code patches\n", out.size());
++    return out;
++}
++
+ int main(int argc, char **argv) {
+     if (argc < 2) return usage();
+-    std::string elf_path = argv[1], entries_path, out, probes_path, modules_dir, overlays_dir;
++    std::string elf_path = argv[1], entries_path, out, probes_path, modules_dir, overlays_dir, code_patches_path;
+     bool stats = false;
+     for (int i = 2; i < argc; ++i) {
+         const std::string arg = argv[i];
+@@ -167,6 +200,7 @@ int main(int argc, char **argv) {
+         else if (arg == "--stats") stats = true;
+         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
+         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
++        else if (arg == "--code-patches" && i + 1 < argc) code_patches_path = argv[++i];
+         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
+         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
+         else return usage();
+@@ -289,6 +323,7 @@ int main(int argc, char **argv) {
+             options.output = out;
+             if (!probes_path.empty())
+                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
++            if (!code_patches_path.empty()) options.code_patches = read_code_patches(code_patches_path, image, program);
+             generate(translations, options);
+         }
+     } catch (const std::exception &error) {
+diff --git a/recomp/vurecomp.cpp b/recomp/vurecomp.cpp
+index a7e0785..f81569f 100644
+--- a/recomp/vurecomp.cpp
++++ b/recomp/vurecomp.cpp
+@@ -16,7 +16,10 @@ namespace fs = std::filesystem;
+ 
+ namespace {
+ 
+-constexpr std::uint32_t kMask = 16383u;
++// The unit being compiled (--vu0 for VU0) and its code size less one: VU1 has 16 KB of code and
++// data, VU0 4 KB of each.
++int g_unit = 1;
++std::uint32_t kMask = 16383u;
+ constexpr int kAcc = 32;
+ 
+ struct Program {
+@@ -384,9 +387,13 @@ Lower lower(std::uint32_t w, std::uint32_t pc) {
+         case 0x64:
+             if (ft) l.writes = static_cast<int>(ft);
+             if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = r.p; ", ft, i); break;
+-        case 0x68: c = std::format("set_vi(r, {}, vu::top(1)); ", it); break;
+-        case 0x69: c = std::format("set_vi(r, {}, vu::itop(1)); ", it); break;
+-        case 0x6C: c = std::format("vu::kick(1, r.vi[{}]); ", is); break;
++        case 0x68: c = std::format("set_vi(r, {}, vu::top({})); ", it, g_unit); break;
++        case 0x69: c = std::format("set_vi(r, {}, vu::itop({})); ", it, g_unit); break;
++        case 0x6C:
++            // XGKICK exists only on VU1: left to the interpreter on VU0
++            if (g_unit == 0) l.supported = false;
++            else c = std::format("vu::kick(1, r.vi[{}]); ", is);
++            break;
+         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
+             c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
+             break;
+@@ -502,6 +509,24 @@ std::string generate(const Program &p, std::string &name) {
+         any_clip = any_clip || ps2::vu::reads_clip(lo, hi);
+         lowers[pc] = l;
+     }
++    // VU0's flags outlive the program: the CPU reads its MAC and status registers (CFC2) after a
++    // microprogram, so every flag result is kept, sticky status bits included, as the interpreter
++    // does. On VU1 only flags the program itself reads are computed.
++    if (g_unit == 0) any_status = any_flags = true;
++    // An instruction left to the interpreter in a branch's delay slot: the interpreter, started
++    // there, would not know the branch is pending and would run on in sequence. Hand over at the
++    // branch instead, so the interpreter runs the pair. (Castlevania's VU0 jump table has XITOP in
++    // its delay slots.)
++    for (bool changed = true; changed;) {
++        changed = false;
++        for (std::uint32_t pc : pcs) {
++            const std::uint32_t prev = (pc - 8u) & kMask;
++            if (lowers[pc].supported || !in.count(prev) || !lowers[prev].supported) continue;
++            if (!lowers[prev].branch && !lowers[prev].jump) continue;
++            lowers[prev].supported = false;
++            changed = true;
++        }
++    }
+     std::map<std::uint32_t, bool> live_in;
+     const auto successors = [&](std::uint32_t pc) {
+         std::vector<std::int64_t> s{static_cast<std::int64_t>((pc + 8u) & kMask)};
+@@ -567,7 +592,7 @@ std::string generate(const Program &p, std::string &name) {
+     std::set<int> shadowed;
+     for (std::uint32_t pc : pcs)
+         for (int reg : upper(word(p.code, pc + 4), true).shadow_reads) shadowed.insert(reg);
+-    name = std::format("vu1_{:016X}", p.key);
++    name = std::format("vu{}_{:016X}", g_unit, p.key);
+     std::string o = std::format("void {}(Vu0Regs &r, std::uint8_t *mem) {{\n    FlagPipe fl;\n    fl.start(r);\n    bool pend = false, pendj = false, ending = false;\n    std::uint32_t jpc = 0;\n    (void)pend;\n    (void)pendj;\n    (void)ending;\n    (void)jpc;\n",
+                                 name);
+     if (!delay.empty()) o += "    std::uint16_t bk = 0, next_bk = 0;\n    unsigned bi = 0;\n    (void)bk;\n    (void)next_bk;\n    (void)bi;\n";
+@@ -635,17 +660,28 @@ std::string generate(const Program &p, std::string &name) {
+         replace_all(o, "vu::interpret(", "fl.flush_q(r); vu::interpret(");
+         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
+     }
++    if (g_unit == 0) {
++        replace_all(o, "vu::interpret(1, ", "vu::interpret(0, ");
++        replace_all(o, "qword(mem, ", "qword0(mem, ");
++    }
+     return local_vi(o);
+ }
+ 
+ }
+ 
+ int main(int argc, char **argv) {
+-    if (argc < 3) {
+-        std::fprintf(stderr, "usage: vurecomp <recorded programs dir> <out dir>\n");
++    int arg = 1;
++    if (argc > 1 && std::string(argv[1]) == "--vu0") {
++        g_unit = 0;
++        kMask = 4095u;
++        ++arg;
++    }
++    if (argc - arg < 2) {
++        std::fprintf(stderr, "usage: vurecomp [--vu0] <recorded programs dir> <out dir>\n");
+         return 1;
+     }
+-    const fs::path in_dir = argv[1], out_dir = argv[2];
++    const fs::path in_dir = argv[arg], out_dir = argv[arg + 1];
++    const std::string prefix = std::format("vu{}_", g_unit);
+     std::vector<Program> programs;
+     for (const auto &e : fs::directory_iterator(in_dir)) {
+         if (e.path().extension() != ".bin") continue;
+@@ -657,7 +693,7 @@ int main(int argc, char **argv) {
+         f.read(reinterpret_cast<char *>(p.code.data()), static_cast<std::streamsize>(p.code.size()));
+         const auto pcs = ps2::vu::reachable(p.code.data(), kMask, entry);
+         if (ps2::vu::program_key(p.code.data(), pcs, entry) != key) {
+-            std::fprintf(stderr, "%s: key mismatch, skipped\n", e.path().filename().c_str());
++            std::fprintf(stderr, "%s: key mismatch, skipped\n", e.path().filename().string().c_str());
+             continue;
+         }
+         if (ps2::vu::branch_in_delay_slot(p.code.data(), kMask, entry)) continue;
+@@ -675,6 +711,20 @@ int main(int argc, char **argv) {
+             if (op == 0x21 || op == 0x25) targets.insert((pc + 16u) & kMask);
+             if (op == 0x08 && ((lo >> 11) & 15u) == 0) targets.insert(((((lo >> 10) & 0x7800u) | (lo & 0x7FFu)) * 8u) & kMask);
+         }
++        // Every other place a program can start in this image, recorded or not: microcode packs
++        // several programs and jump tables (a branch every 16 or 32 bytes, one per entry the CPU
++        // starts with MSCAL), and a recording only finds those a run happened to use; the rest
++        // fall to the interpreter. A start is an instruction no other one falls through to: the
++        // first, and the one after an unconditional branch, a jump or an end (E bit) and its delay
++        // slot.
++        std::uint32_t end = kMask + 1u;
++        while (end >= 8u && word(programs[i].code, end - 8u) == 0u && word(programs[i].code, end - 4u) == 0u) end -= 8u;
++        targets.insert(0u);
++        for (std::uint32_t pc = 0; pc + 16u < end; pc += 8u) {
++            const std::uint32_t lo = word(programs[i].code, pc), hi = word(programs[i].code, pc + 4);
++            const std::uint32_t op = lo >> 25;
++            if ((hi & 0x40000000u) || (!(hi & 0x80000000u) && (op == 0x20 || op == 0x21 || op == 0x24 || op == 0x25))) targets.insert(pc + 16u);
++        }
+         for (std::uint32_t target : targets) {
+             const std::uint64_t key = ps2::vu::program_key(programs[i].code.data(), ps2::vu::reachable(programs[i].code.data(), kMask, target), target);
+             if (ps2::vu::branch_in_delay_slot(programs[i].code.data(), kMask, target)) continue;
+@@ -684,7 +734,7 @@ int main(int argc, char **argv) {
+     std::sort(programs.begin(), programs.end(), [](const Program &a, const Program &b) { return a.key < b.key; });
+     fs::create_directories(out_dir);
+     for (const auto &e : fs::directory_iterator(out_dir))
+-        if (e.path().filename().string().rfind("vu1_", 0) == 0) fs::remove(e.path());
++        if (e.path().filename().string().rfind(prefix, 0) == 0) fs::remove(e.path());
+     const std::size_t per_file = 16;
+     std::vector<std::string> names;
+     for (std::size_t first = 0; first < programs.size(); first += per_file) {
+@@ -695,15 +745,19 @@ int main(int argc, char **argv) {
+             names.push_back(name);
+         }
+         text += "}\n";
+-        std::ofstream(out_dir / std::format("vu1_{:03}.cpp", first / per_file)) << text;
++        std::ofstream(out_dir / std::format("{}{:03}.cpp", prefix, first / per_file)) << text;
+     }
++    const std::string array = g_unit == 0 ? "kVu0Programs" : "kVuPrograms";
+     std::string table = "#include \"ps2/vu_ops.hpp\"\n\nnamespace gen {\n";
+     for (const auto &n : names) table += std::format("void {}(ps2::Vu0Regs &r, std::uint8_t *mem);\n", n);
+-    table += "\nconst ps2::vu::Program kVuPrograms[] = {\n";
++    table += std::format("\nconst ps2::vu::Program {}[] = {{\n", array);
+     for (std::size_t i = 0; i < programs.size(); ++i) table += std::format("    {{0x{:016X}ull, {}}},\n", programs[i].key, names[i]);
+     if (programs.empty()) table += "    {0, nullptr},\n";
+-    table += std::format("}};\n\n}}\n\nvoid register_generated_vu() {{ ps2::vu::register_programs(gen::kVuPrograms, {}u); }}\n", programs.size());
+-    std::ofstream(out_dir / "vu1_table.cpp") << table;
+-    std::printf("%zu VU1 programs, %zu of them jump targets\n", programs.size(), programs.size() - recorded);
++    if (g_unit == 0)
++        table += std::format("}};\n\n}}\n\nvoid register_generated_vu0() {{ ps2::vu::register_programs_vu0(gen::{}, {}u); }}\n", array, programs.size());
++    else
++        table += std::format("}};\n\n}}\n\nvoid register_generated_vu() {{ ps2::vu::register_programs(gen::{}, {}u); }}\n", array, programs.size());
++    std::ofstream(out_dir / (prefix + "table.cpp")) << table;
++    std::printf("%zu VU%d programs, %zu of them jump targets\n", programs.size(), g_unit, programs.size() - recorded);
+     return 0;
+ }
+diff --git a/runtime/include/ps2/generated.hpp b/runtime/include/ps2/generated.hpp
+index 45ff208..3f6b54b 100644
+--- a/runtime/include/ps2/generated.hpp
++++ b/runtime/include/ps2/generated.hpp
+@@ -10,6 +10,11 @@
+ 
+ namespace ps2 {
+ 
++// Code patches the translator emitted both ways (eerecomp --code-patches): bit n is on when the
++// patch switch n is (0: widescreen, from --widescreen).
++extern PS2_RUNTIME_DATA std::uint32_t g_code_patches;
++inline bool code_patch_on(std::uint32_t flag) { return (g_code_patches >> flag) & 1u; }
++
+ using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
+ 
+ inline constexpr std::uint32_t kMaxDepth = 192;
+diff --git a/runtime/include/ps2/vu_ops.hpp b/runtime/include/ps2/vu_ops.hpp
+index d98afb7..ddc0f8f 100644
+--- a/runtime/include/ps2/vu_ops.hpp
++++ b/runtime/include/ps2/vu_ops.hpp
+@@ -27,12 +27,19 @@ struct Program {
+ };
+ 
+ void register_programs(const Program *programs, std::uint32_t count);
++// VU0's compiled microprograms (vurecomp --vu0), keyed over VU0's 4 KB of code.
++void register_programs_vu0(const Program *programs, std::uint32_t count);
+ 
+ inline std::uint32_t lower_major(std::uint32_t lo) { return lo >> 25; }
+-// Flag reads bypass the one-instruction VI delay seen by branch operands.
++// Flag reads bypass the one-instruction VI delay seen by branch operands. So do the integer loads
++// ILW and ILWR: their result takes four cycles, so a branch on the loaded register stalls until
++// it arrives and then sees the new value (PCSX2's microVU skips the VI delay on a stalled branch).
++// Castlevania: Lament of Innocence's 2D VU1 program loads each packet's type with ILW and branches
++// on it right away; with the delay every menu packet was misread.
+ inline bool branch_delay_exempt(std::uint32_t lo) {
+     switch (lower_major(lo)) {
+-    case 0x10: case 0x12: case 0x13: case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: case 0x1C: case 0x21: case 0x25: return true;
++    case 0x04: case 0x10: case 0x12: case 0x13: case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: case 0x1C: case 0x21: case 0x25: return true;
++    case 0x40: return (lo & 0x7FFu) == 0x3FEu;
+     default: return false;
+     }
+ }
+@@ -569,6 +576,8 @@ struct FlagPipe {
+ };
+ 
+ PS2_VU_INLINE std::uint8_t *qword(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 1023u) * 16u; }
++// VU0's data memory: 4 KB, so 256 quadwords.
++PS2_VU_INLINE std::uint8_t *qword0(std::uint8_t *mem, std::uint32_t index) { return mem + (index & 255u) * 16u; }
+ PS2_VU_INLINE void set_vi(Vu0Regs &r, unsigned i, std::uint32_t v) {
+     if (i) r.vi[i] = static_cast<std::uint16_t>(v);
+ }
+diff --git a/runtime/src/dispatch.cpp b/runtime/src/dispatch.cpp
+index fe6d8b7..27fd083 100644
+--- a/runtime/src/dispatch.cpp
++++ b/runtime/src/dispatch.cpp
+@@ -1,5 +1,6 @@
+ #include "ps2/generated.hpp"
+ #include "ps2/system.hpp"
++#include "ps2/camera.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -193,6 +194,7 @@ void stop(Cpu &c, std::uint32_t pc, const char *what) {
+ }
+ 
+ void probe(Cpu &c, std::uint32_t pc) {
++    if (camera::hook(c, pc)) return;
+     std::fprintf(stderr, "[probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X ra %08X v0 %08X\n", pc, c.r[4].w[0], c.r[5].w[0], c.r[6].w[0],
+                  c.r[7].w[0], c.r[31].w[0], c.r[2].w[0]);
+ }

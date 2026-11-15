@@ -1,0 +1,860 @@
+diff --git a/runtime/include/ps2/memory.hpp b/runtime/include/ps2/memory.hpp
+index 6a919d2..efd4b09 100644
+--- a/runtime/include/ps2/memory.hpp
++++ b/runtime/include/ps2/memory.hpp
+@@ -11,11 +11,19 @@ inline constexpr std::uint32_t kRamSize = 32u << 20;
+ inline constexpr std::uint32_t kScratchpadBase = 0x70000000u;
+ inline constexpr std::uint32_t kScratchpadSize = 16u << 10;
+ 
+-extern std::uint8_t g_ram[];
+-extern std::uint8_t g_spr[];
+-
+-extern bool g_watch_on;
+-extern std::uint32_t g_watch_base, g_watch_end;
++// Game code built as a DLL (PS2_GAME_DLL) reads the runtime's memory through the executable's
++// import table; explicit dllimport keeps those accesses from depending on MinGW's auto-import.
++#if defined(_WIN32) && defined(PS2_GAME_DLL)
++#define PS2_RUNTIME_DATA __declspec(dllimport)
++#else
++#define PS2_RUNTIME_DATA
++#endif
++
++extern PS2_RUNTIME_DATA std::uint8_t g_ram[];
++extern PS2_RUNTIME_DATA std::uint8_t g_spr[];
++
++extern PS2_RUNTIME_DATA bool g_watch_on;
++extern PS2_RUNTIME_DATA std::uint32_t g_watch_base, g_watch_end;
+ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via);
+ void watch_span(std::uint32_t a, std::uint32_t n, const char *via);
+ void init_watch();
+diff --git a/runtime/include/ps2/system.hpp b/runtime/include/ps2/system.hpp
+index f447223..776f910 100644
+--- a/runtime/include/ps2/system.hpp
++++ b/runtime/include/ps2/system.hpp
+@@ -50,6 +50,7 @@ struct Options {
+     bool trace_iop_hle = false;
+     std::string frames_dir;
+     std::uint32_t frame_every = 60;
++    std::uint64_t frames_from = 0;  // --frames-from: frames are dumped only from this one on
+     std::vector<Press> presses;
+     std::vector<AxisPress> axis_presses;
+     std::vector<Patch> patches;
+@@ -59,6 +60,15 @@ struct Options {
+     std::function<void()> on_memcard_saved;
+     std::string save_state_path;
+     std::uint64_t save_state_frame = 0;
++    // Where the window's quick save (F5) and quick load (F6) keep their state; empty turns them off.
++    std::string state_dir;
++    // The first words of the VU1 microcode that draws a game's 2D layer (HUD, menus, text). With
++    // widescreen on, what it draws keeps its 4:3 shape, centred, while the 3D view (widened by a
++    // code patch) fills 16:9. Empty leaves every draw as the game makes it.
++    std::vector<std::uint32_t> widescreen_2d_vu1;
++    // The game's camera, for the third-person camera (camera.hpp): "hook:target:eye:matrix:player" in
++    // hex, empty when the game has none.
++    std::string third_person_camera;
+ };
+ 
+ extern Options g_options;
+@@ -101,7 +111,7 @@ std::uint64_t frame_count();
+ bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
+ 
+ struct WindowTarget {
+-    enum Kind { X11, Wayland, Canvas, Metal } kind = X11;
++    enum Kind { X11, Wayland, Canvas, Metal, Windows } kind = X11;  // Windows: display = HINSTANCE, surface = HWND
+     void *display = nullptr;
+     std::uint64_t window = 0;
+     void *surface = nullptr;
+@@ -113,6 +123,32 @@ struct WindowTarget {
+ bool attach_window(const WindowTarget &target);
+ void resize_window(std::uint32_t width, std::uint32_t height);
+ bool present_frame();
++// A message for the player about the display (a graphics API fallback), once; empty if none.
++std::string take_display_notice();
++// The internal resolution the GPU renderer is using (1 to 6).
++std::uint32_t gpu_scale();
++// True when switching widescreen while playing takes full effect (see system.cpp).
++bool widescreen_live();
++// The F10 menu (host/menu.cpp) pauses the game while it is open: the emulation waits at the next frame
++// boundary until the pause is lifted. Threaded window runs only: elsewhere nothing would draw the menu.
++void request_pause(bool on);
++bool paused();  // the emulation is waiting in a pause
++// Draws over the presentation pass, after the picture and the on-screen text (the menu's ImGui draw
++// data); the argument is the WGPURenderPassEncoder.
++void set_menu_draw(void (*draw)(void *render_pass));
++void *gpu_device();                  // the WGPUDevice
++std::uint32_t gpu_surface_format();  // the window's WGPUTextureFormat
++// Shows the last picture again, with the menu, without advancing the game (while paused).
++bool present_again();
++// Frame interpolation (the native renderer's frame rate setting): the game's frames are held, and the render
++// loop calls this as often as it can; it shows a picture blended between the last two frames when the next
++// refresh of a refresh_hz display is due. False when nothing was shown.
++bool present_between(double refresh_hz);
++// How many pictures frame interpolation has shown so far (present_between), for a pictures-per-second count.
++std::uint64_t pictures_between();
++// The on-screen display: an RGBA image shown over the top-left corner of the window (WebGPU
++// presentation only); nullptr hides it.
++void set_osd(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height);
+ void init_graphics();
+ void start_render_thread();
+ void start_vu_thread();
+diff --git a/runtime/src/dmac.cpp b/runtime/src/dmac.cpp
+index 34fe4f2..5368b1e 100644
+--- a/runtime/src/dmac.cpp
++++ b/runtime/src/dmac.cpp
+@@ -9,6 +9,7 @@
+ #include "ps2/memory.hpp"
+ #include "ps2/system.hpp"
+ #include "vif.hpp"
++#include "vu_micro.hpp"
+ 
+ #include "ps2/state.hpp"
+ 
+@@ -22,6 +23,8 @@ namespace ps2::dmac {
+ 
+ namespace {
+ 
++bool g_vif1_ref = false;  // VIF1 data being delivered from a REF tag's address
++
+ struct Channel {
+     std::uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr[2] = {}, sadr = 0;
+     bool paused = false, pause_end = false, tag_end = false;
+@@ -46,13 +49,37 @@ bool tag_data_in_ring(std::uint32_t chcr) {
+     return id == 1 || id == 7;
+ }
+ 
++// The DMAC reaches the vector units' memories too, at their physical addresses 0x11000000 to
++// 0x1100FFFF (the way PCSX2 maps them). Castlevania: Lament of Innocence lets VU0 transform a
++// batch of vertices and brings the results back to the scratchpad with toSPR from 0x11004000.
++bool in_vu(std::uint32_t address) {
++    const std::uint32_t p = address & 0x1FFFFFF0u;
++    return !(address & 0x80000000u) && p >= 0x11000000u && p < 0x11010000u;
++}
++
++std::uint8_t *vu_memory(std::uint32_t address) {
++    const std::uint32_t p = address & 0x1FFFFFF0u;
++    switch ((p >> 12) & 0xFu) {
++    case 0x0: case 0x1: case 0x2: case 0x3: return g_vu0_code + (p & 0xFF0u);
++    case 0x4: case 0x5: case 0x6: case 0x7: return g_vu0_mem + (p & 0xFF0u);
++    case 0x8: case 0x9: case 0xA: case 0xB: return g_vu1_code + (p & 0x3FF0u);
++    default: return g_vu1_mem + (p & 0x3FF0u);
++    }
++}
++
+ const std::uint8_t *source(std::uint32_t address) {
+     if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
++    if (in_vu(address)) return vu_memory(address);
+     return g_ram + (address & (kRamSize - 16));
+ }
+ 
+ std::uint8_t *target(std::uint32_t address) {
+     if (address & 0x80000000u) return g_spr + (address & (kScratchpadSize - 1));
++    if (in_vu(address)) {
++        const std::uint32_t p = address & 0x1FFFFFF0u;
++        if (!(p & 0x4000u)) vu::code_changed((p >> 15) & 1u);
++        return vu_memory(address);
++    }
+     return g_ram + (address & (kRamSize - 16));
+ }
+ 
+@@ -62,14 +89,14 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
+     const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
+     const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 1)) : kRamSize - (address & (kRamSize - 16));
+     const std::uint8_t *data = source(address);
+-    if (bytes > room || ch == 9) {
++    if (bytes > room || ch == 9 || in_vu(address)) {
+         buffer.resize(bytes);
+         for (std::uint32_t i = 0; i < qwc; ++i) std::memcpy(buffer.data() + i * 16, source(address + i * 16), 16);
+         data = buffer.data();
+     }
+     switch (ch) {
+     case 0: vif::transfer(0, data, qwc); break;
+-    case 1: vif::transfer(1, data, qwc); break;
++    case 1: vif::transfer(1, data, qwc, g_vif1_ref ? address : 0u); break;
+     case 2: gif::transfer(3, data, qwc); break;
+     case 9:
+         for (std::uint32_t i = 0; i < qwc; ++i)
+@@ -293,7 +320,9 @@ void run_chain(int ch) {
+             deliver_ring(ch, data, qwc);
+             c.madr = ring(data + qwc * 16);
+         } else {
++            g_vif1_ref = ch == 1 && (id == 0 || id == 3 || id == 4);  // REFE, REF, REFS: data from elsewhere
+             deliver(ch, data, qwc);
++            g_vif1_ref = false;
+             c.madr = data + qwc * 16;
+         }
+         if (vif_stalled(ch)) {
+@@ -309,6 +338,7 @@ void run_chain(int ch) {
+ void start(int ch) {
+     Channel &c = g_ch[ch];
+     c.paused = false;
++    if (ch == 1) vif::chain_start();  // frame interpolation's log of VIF1 (vif.hpp)
+     c.tag_end = c.qwc && chain_ends_after_current(c);
+     ++g_starts[ch];
+     static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
+diff --git a/runtime/src/kernel.cpp b/runtime/src/kernel.cpp
+index 3024df3..0d20ce8 100644
+--- a/runtime/src/kernel.cpp
++++ b/runtime/src/kernel.cpp
+@@ -253,10 +253,15 @@ void add_handler(Cpu &c, std::vector<Handler> &list) {
+     ret(c, h.id);
+ }
+ 
++// The kernel answers with how many handlers the cause still has. Libraries that share an
++// interrupt rely on it: Castlevania: Lament of Innocence's movie player masks the VBLANK
++// interrupt, removes its own handler and unmasks it again only when that count is not zero,
++// so that the game's own VSync handler keeps running after a movie.
+ void remove_handler(Cpu &c, std::vector<Handler> &list) {
++    const std::uint32_t cause = arg(c, 0);
+     const int id = static_cast<int>(arg(c, 1));
+     list.erase(std::remove_if(list.begin(), list.end(), [&](const Handler &h) { return h.id == id; }), list.end());
+-    ret(c, 0);
++    ret(c, static_cast<std::uint32_t>(std::count_if(list.begin(), list.end(), [&](const Handler &h) { return h.cause == cause; })));
+ }
+ 
+ void fire_alarm(int id);
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 7a0699c..3b48d93 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -15,6 +15,7 @@ alignas(64) std::uint8_t g_vu0_code[4096];
+ alignas(64) std::uint8_t g_vu0_mem[4096];
+ alignas(64) std::uint8_t g_vu1_code[16384];
+ alignas(64) std::uint8_t g_vu1_mem[16384];
++std::uint32_t g_code_patches = 0;
+ 
+ namespace {
+ 
+@@ -23,8 +24,8 @@ enum class Region { Ram, Scratchpad, Io, Vu, Rom, None };
+ }
+ 
+ // A watchpoint for porting work: PS2_WATCH=base,len makes every write into
+-// that range of main memory print itself, guest store or bulk copy, with the
+-// cpu state at the time.
++// that range of main memory (or of the scratchpad, at 0x70000000) print itself,
++// guest store or bulk copy, with the cpu state at the time.
+ bool g_watch_on = false;
+ std::uint32_t g_watch_base = 0, g_watch_end = 0;
+ 
+@@ -32,7 +33,7 @@ void init_watch() {
+     if (const char *spec = std::getenv("PS2_WATCH")) {
+         std::uint32_t base = 0, len = 0;
+         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {
+-            g_watch_base = base & (kRamSize - 1);
++            g_watch_base = (base >> 14) == (kScratchpadBase >> 14) ? base : base & (kRamSize - 1);
+             g_watch_end = g_watch_base + len;
+             g_watch_on = true;
+             std::fprintf(stderr, "[watch] writes to 0x%08X..0x%08X will print\n", g_watch_base, g_watch_end);
+diff --git a/runtime/src/system.cpp b/runtime/src/system.cpp
+index 86f8ca9..3cb7084 100644
+--- a/runtime/src/system.cpp
++++ b/runtime/src/system.cpp
+@@ -15,6 +15,7 @@
+ #include "ps2/generated.hpp"
+ #include "ps2/memory.hpp"
+ #include "ps2/state.hpp"
++#include "ps2/graphics.hpp"
+ #include "ps2/state_request.hpp"
+ #include "ps2/system.hpp"
+ #include "ps2/video.hpp"
+@@ -32,11 +33,16 @@
+ #include <fstream>
+ #include <cstdlib>
+ #include <iterator>
++#include <condition_variable>
+ #include <mutex>
+ #include <stdexcept>
+ 
+ namespace ps2 {
+ 
++namespace iop::spu2 {
++extern std::uint64_t g_tick_ns;
++}
++
+ Cpu g_cpu;
+ Options g_options;
+ 
+@@ -162,15 +168,29 @@ void apply_patches(bool boot) {
+     }
+ }
+ 
++// The F10 menu's pause (request_pause): the emulation waits in vblank() while it's set.
++namespace {
++std::mutex g_pause_mutex;
++std::condition_variable g_pause_cv;
++std::atomic<bool> g_pause{false}, g_paused_now{false};
++}
++
+ void vblank() {
+     ++g_frames;
+     time_frames();
+     apply_presses();
+     apply_patches(false);
+     if (g_options.on_vblank) g_options.on_vblank();
++    // The F10 menu's pause: this frame has been shown; wait here, at the frame boundary, until it closes.
++    if (g_pause.load()) {
++        std::unique_lock lock(g_pause_mutex);
++        g_paused_now = true;
++        g_pause_cv.wait(lock, [] { return !g_pause.load() || g_halted; });
++        g_paused_now = false;
++    }
+     iop::sio2::flush_cards();
+     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
+-    if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames % g_options.frame_every == 0) dump_frame();
++    if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames >= g_options.frames_from && g_frames % g_options.frame_every == 0) dump_frame();
+     hw::vblank_start();
+     iop::vblank(true);
+     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
+@@ -248,6 +268,7 @@ void halt(const std::string &reason) {
+     if (!g_halted) std::fprintf(stderr, "[ee] halted: %s\n", reason.c_str());
+     g_halted = true;
+     g_halt_reason = reason;
++    g_pause_cv.notify_all();  // a paused emulation wakes up to stop
+ }
+ 
+ bool halted() { return g_halted; }
+@@ -268,7 +289,7 @@ std::uint32_t video_options() { return g_video_options.load(std::memory_order_re
+ namespace {
+ 
+ constexpr char kStateMagic[8] = {'P', 'S', '2', 'S', 'T', 'A', 'T', 'E'};
+-constexpr std::uint32_t kStateVersion = 6;
++constexpr std::uint32_t kStateVersion = 9;
+ 
+ std::function<void()> event_action(int id, std::uint64_t at) {
+     if (id == hw::kEventVblank) return vblank;
+@@ -398,8 +419,25 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
+ void sync_iop() {
+     const std::uint64_t t = now();
+     if (t > g_iop_synced) {
++        // Development measurement (PS2_IOP_TIME): the IOP's share, every 300 frames.
++        static const bool timed = std::getenv("PS2_IOP_TIME") != nullptr;
++        const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+         iop::run(t - g_iop_synced);
+         g_iop_synced = t;
++        if (timed) {
++            static std::uint64_t ns = 0, last = 0, spu_last = 0;
++            ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++            const std::uint64_t frame = frame_count();
++            if (frame >= last + 300) {
++                if (last)
++                    std::fprintf(stderr, "[iop-time] frames %llu-%llu: IOP %.2f ms/frame, of which SPU2 mixing %.2f\n", static_cast<unsigned long long>(last),
++                                 static_cast<unsigned long long>(frame), ns / 1e6 / static_cast<double>(frame - last),
++                                 (iop::spu2::g_tick_ns - spu_last) / 1e6 / static_cast<double>(frame - last));
++                last = frame;
++                ns = 0;
++                spu_last = iop::spu2::g_tick_ns;
++            }
++        }
+     }
+     sif::pump();
+ }
+@@ -408,12 +446,44 @@ void request_iop_sync() {
+     if (g_cpu.budget > 64) set_budget(g_cpu, 64);
+ }
+ 
++// Widescreen changes while playing: the presentation's aspect and the 2D narrowing read
++// g_options.widescreen every frame, and the widescreen code patches read their switch each time they
++// run. The game reads the PS2's own TV-aspect setting (OSD config) only at boot, so that one keeps the
++// value it had then.
++bool widescreen_live() { return true; }
++
++void request_pause(bool on) {
++    {
++        std::lock_guard lock(g_pause_mutex);
++        g_pause = on;
++    }
++    g_pause_cv.notify_all();
++}
++
++bool paused() { return g_paused_now.load(); }
++
+ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
+     init_watch();
++    g_code_patches = g_options.widescreen ? 1u : 0u;
++    static bool listening = false;
++    if (!listening) {
++        listening = true;
++        add_graphics_listener([](const Graphics &before, const Graphics &now) {
++            if (before.widescreen == now.widescreen) return;
++            g_options.widescreen = now.widescreen;
++            g_code_patches = (g_code_patches & ~1u) | (now.widescreen ? 1u : 0u);
++        });
++    }
+     hw::reset();
+     kernel::reset();
+-    if (!g_options.disc_path.empty() && !disc::open(g_options.disc_path))
+-        std::fprintf(stderr, "[ee] cannot open disc image %s\n", g_options.disc_path.c_str());
++    // --disc names a disc image, or a folder holding the disc's files copied out of one (with its
++    // layout.txt), which needs no image at all.
++    if (!g_options.disc_path.empty()) {
++        std::error_code ec;
++        const bool folder = std::filesystem::is_directory(g_options.disc_path, ec);
++        if (!(folder ? disc::open_directory(g_options.disc_path) : disc::open(g_options.disc_path)))
++            std::fprintf(stderr, "[ee] cannot open the disc %s\n", g_options.disc_path.c_str());
++    }
+     iop::set_trace(g_options.trace_iop_modules, g_options.trace_iop_hle);
+     iop::reset();
+     std::vector<std::string> guest_args = args;
+@@ -501,6 +571,8 @@ bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::
+ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast<int>(t.kind), t.display, t.window, t.surface, t.selector, t.width, t.height); }
+ void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
+ bool present_frame() { return gs::present(); }
++bool present_between(double refresh_hz) { return gs::present_between(refresh_hz); }
++std::uint64_t pictures_between() { return gs::pictures_between(); }
+ void init_graphics() { gs::init(); }
+ void start_render_thread() { gs::start_thread(); }
+ void start_vu_thread() { gs::queue::vu().start(32u << 20); }
+@@ -519,10 +591,11 @@ void run_vu_thread() {
+         const std::uint8_t *payload = nullptr;
+         while (in.peek(h, payload)) {
+             switch (h.type) {
+-            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0); break;
++            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0, h.arg1); break;
+             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+             case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
+             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
++            case gs::queue::kVif1Start: vif::chain_start(); break;
+             case gs::queue::kGifReset:
+                 gif::drop_held();
+                 gs::queue::render().post(gs::queue::kGifReset, h.arg0, h.arg1, payload, h.bytes);
+@@ -637,6 +710,7 @@ bool parse_axis(const std::string &spec, AxisPress &press) {
+ }
+ 
+ double gpu_busy_ms() { return gs::gpu_busy_ms(); }
++void set_osd(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t height) { gs::set_osd(rgba, width, height); }
+ 
+ #ifdef __EMSCRIPTEN__
+ EM_ASYNC_JS(void, ps2_browser_yield, (), {
+diff --git a/runtime/src/vif.cpp b/runtime/src/vif.cpp
+index 49ec09c..9247b1e 100644
+--- a/runtime/src/vif.cpp
++++ b/runtime/src/vif.cpp
+@@ -6,10 +6,15 @@
+ #include "hw.hpp"
+ #include "vu_micro.hpp"
+ 
++#include "ps2/graphics.hpp"
+ #include "ps2/state.hpp"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <deque>
++#include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ namespace ps2::vif {
+@@ -26,12 +31,29 @@ struct Unit {
+ 
+ Unit g_units[2];
+ Unit g_vu_side;
++bool g_summarizing = false;  // chunks (frame interpolation)
++
++// Where the words VIF1 runs came from: the block being run (data, its REF source) or what pending holds
++// (from each offset on, the source of the block it came from; 0: not a REF).
++const std::uint32_t *g_block = nullptr;
++std::size_t g_block_words = 0;
++std::uint32_t g_block_source = 0;
++std::vector<std::pair<std::size_t, std::uint32_t>> g_pending_sources;
++
++// chunks(): the calls summarised, and the one under way.
++std::deque<Chunk> g_chunks;
++std::mutex g_chunks_mutex;
++constexpr std::size_t kChunks = 32768;  // about 25 frames
++std::uint64_t g_chunk_key = 1469598103934665603ull;
++void mix(std::uint64_t v) { g_chunk_key = (g_chunk_key ^ v) * 1099511628211ull; }
+ std::uint64_t g_commands[2][128];
+ std::uint8_t g_dry_run[16384];
+ 
+ bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
+ bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
+-Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
++Unit &state(int unit) {
++    return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit];
++}
+ 
+ std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
+ std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
+@@ -217,7 +239,45 @@ std::uint32_t data_words(int unit, std::uint32_t cmd) {
+     }
+ }
+ 
++void execute_command(int unit, std::uint32_t cmd, const std::uint32_t *data);
++
++std::uint32_t source_of(const std::uint32_t *data) {
++    if (g_block && data >= g_block && data < g_block + g_block_words)
++        return g_block_source ? g_block_source + static_cast<std::uint32_t>(data - g_block) * 4u : 0u;
++    const std::vector<std::uint32_t> &pending = state(1).pending;
++    if (pending.empty() || data < pending.data() || data >= pending.data() + pending.size()) return 0;
++    const std::size_t at = static_cast<std::size_t>(data - pending.data());
++    std::uint32_t source = 0;
++    for (const auto &[from, s] : g_pending_sources)
++        if (from <= at) source = s ? s + static_cast<std::uint32_t>(at - from) * 4u : 0u;
++    return source;
++}
++
++// A command, summarised into chunks while frame interpolation is on.
+ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data) {
++    if (unit != 1 || !g_summarizing || shadow(unit)) {
++        execute_command(unit, cmd, data);
++        return;
++    }
++    const std::uint32_t op = (cmd >> 24) & 0x7Fu;
++    if (op == 0x14 || op == 0x15 || op == 0x17) {
++        mix(op == 0x17 ? 0x17ull << 56 : (0x14ull << 56) | (cmd & 0xFFFFu));
++        const std::uint64_t before = vu::kicks();
++        execute_command(unit, cmd, data);
++        Chunk c{g_chunk_key, static_cast<std::uint32_t>(before), static_cast<std::uint32_t>(vu::kicks() - before)};
++        g_chunk_key = 1469598103934665603ull;
++        std::lock_guard lock(g_chunks_mutex);
++        if (g_chunks.size() >= kChunks) g_chunks.pop_front();
++        g_chunks.push_back(c);
++        return;
++    }
++    if ((op & 0x60u) == 0x60u) mix((0x60ull << 56) | (static_cast<std::uint64_t>(cmd & 0xFF00C000u) << 16) | source_of(data));
++    else if (op == 0x50 || op == 0x51) mix(0x50ull << 56);
++    else if (op == 0x4A) mix((0x4Aull << 56) | cmd);
++    execute_command(unit, cmd, data);
++}
++
++void execute_command(int unit, std::uint32_t cmd, const std::uint32_t *data) {
+     Unit &u = state(unit);
+     const std::uint32_t op = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
+     u.code = cmd;
+@@ -286,6 +346,18 @@ void process(int unit) {
+     Unit &u = state(unit);
+     const std::size_t pos = run(unit, u.pending.data(), u.pending.size());
+     u.pending.erase(u.pending.begin(), u.pending.begin() + static_cast<std::ptrdiff_t>(pos));
++    if (unit != 1 || shadow(unit) || g_pending_sources.empty()) return;  // the real VIF1's only (not the EE thread's dry run)
++    // The sources follow what is left: offsets down by pos, the first left starting at 0.
++    std::vector<std::pair<std::size_t, std::uint32_t>> left;
++    for (std::size_t i = 0; i < g_pending_sources.size(); ++i) {
++        const auto [from, s] = g_pending_sources[i];
++        const std::size_t to = i + 1 < g_pending_sources.size() ? g_pending_sources[i + 1].first : ~std::size_t{0};
++        if (to <= pos) continue;
++        if (from >= pos) left.emplace_back(from - pos, s);
++        else left.emplace_back(0, s ? s + static_cast<std::uint32_t>(pos - from) * 4u : 0u);
++    }
++    if (u.pending.empty()) left.clear();
++    g_pending_sources = std::move(left);
+ }
+ 
+ }
+@@ -305,24 +377,52 @@ void stats() {
+     }
+ }
+ 
+-void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, 0, data, qwc * 16);
++void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc, std::uint32_t source) {
++    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, source, data, qwc * 16);
+     Unit &u = state(unit);
++    const bool sourced = unit == 1 && !shadow(unit);
+     if (u.pending.empty() && !u.stalled) {
+         const auto *words = reinterpret_cast<const std::uint32_t *>(data);
+         const std::size_t count = static_cast<std::size_t>(qwc) * 4;
++        if (sourced) g_block = words, g_block_words = count, g_block_source = source;
+         const std::size_t pos = run(unit, words, count);
+-        if (pos < count) u.pending.assign(words + pos, words + count);
++        if (sourced) g_block = nullptr;
++        if (pos < count) {
++            u.pending.assign(words + pos, words + count);
++            if (sourced) g_pending_sources.assign(1, {0, source ? source + static_cast<std::uint32_t>(pos) * 4u : 0u});
++        }
+         return;
+     }
+     const std::size_t old = u.pending.size();
+     u.pending.resize(old + static_cast<std::size_t>(qwc) * 4);
+     std::memcpy(u.pending.data() + old, data, static_cast<std::size_t>(qwc) * 16);
++    if (sourced) g_pending_sources.emplace_back(old, source);
+     process(unit);
+ }
+ 
+ bool stalled(int unit) { return state(unit).stalled; }
+ 
++void chain_start() {
++    if (gs::queue::vu_active() && !on_vu_thread()) {
++        gs::queue::vu().post(gs::queue::kVif1Start, 0, 0, nullptr, 0);
++        return;
++    }
++    static const bool matching = std::getenv("PS2_NATIVE_MATCH") != nullptr || std::getenv("PS2_NATIVE_REPLAY") != nullptr;
++    g_summarizing = matching || ps2::graphics().frame_rate > 60;
++    if (!g_summarizing) {
++        std::lock_guard lock(g_chunks_mutex);
++        g_chunks.clear();
++    }
++}
++
++void chunks(std::uint32_t first, std::uint32_t last, std::vector<Chunk> &out) {
++    out.clear();
++    if (!first || last < first) return;
++    std::lock_guard lock(g_chunks_mutex);
++    for (const Chunk &c : g_chunks)
++        if (c.kicks_before + 1 >= first && c.kicks_before < last) out.push_back(c);
++}
++
+ std::uint32_t read(int unit, std::uint32_t reg) {
+     const Unit &u = state(unit);
+     switch (reg) {
+diff --git a/runtime/src/vif.hpp b/runtime/src/vif.hpp
+index 45624eb..76b0712 100644
+--- a/runtime/src/vif.hpp
++++ b/runtime/src/vif.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <vector>
+ 
+ namespace ps2::state {
+ class Stream;
+@@ -13,8 +14,22 @@ void state(ps2::state::Stream &s);
+ void reset();
+ void reset_vu_side();
+ void stats();
+-void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc);
++// source: where in memory a DMA REF tag took the data from (0 for data in the chain itself, or not a DMA).
++void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc, std::uint32_t source = 0);
+ bool stalled(int unit);
++// A VIF1 DMA starts: whether VIF1 summarises VU1's work (chunks, below) follows the frame rate setting
++// (frame interpolation above 60), from here on.
++void chain_start();
++// What VU1 drew, one microprogram call at a time (frame interpolation pairs them between frames): key tells
++// alike calls apart (the program, the unpacks' formats and the memory a DMA REF took their data from, not
++// their counts or VU addresses, which change as lists grow and shrink); its kicks are kicks_before + 1 ..
++// kicks_before + kicks, by the GS's count. chunks() gives those of kicks first..last (with the calls that
++// kicked nothing among them), oldest first; any thread.
++struct Chunk {
++    std::uint64_t key = 0;
++    std::uint32_t kicks_before = 0, kicks = 0;
++};
++void chunks(std::uint32_t first, std::uint32_t last, std::vector<Chunk> &out);
+ std::uint32_t read(int unit, std::uint32_t reg);
+ void write(int unit, std::uint32_t reg, std::uint32_t value);
+ 
+diff --git a/runtime/src/vu_micro.cpp b/runtime/src/vu_micro.cpp
+index e83b8c9..8145936 100644
+--- a/runtime/src/vu_micro.cpp
++++ b/runtime/src/vu_micro.cpp
+@@ -12,6 +12,7 @@
+ #include "ps2/state.hpp"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -50,6 +51,7 @@ std::uint32_t g_generation[2] = {1, 1};
+ // programs (setting TOP to 0) while a VU1 program runs, and one shared value
+ // let VU1 read VU0's TOP mid-program (MGS2 then drew from the wrong buffer)
+ std::uint32_t g_top[2] = {}, g_itop[2] = {};
++std::uint64_t g_kicks = 0;
+ 
+ struct QDelay {
+     std::uint32_t generation = 0, value = 0;
+@@ -482,7 +484,12 @@ void xgkick(Unit &u, std::uint32_t address) {
+             std::memcpy(buffer + count * 16, qword(u, q), 16);
+         done = eop;
+     }
+-    gif::transfer(1, buffer, count);
++    // The game's 2D microcode (Options::widescreen_2d_vu1) draws for 4:3 even in widescreen.
++    const auto &narrow = g_options.widescreen_2d_vu1;
++    const bool narrow_2d = g_options.widescreen && u.n == 1 && !narrow.empty() && narrow.size() * 4 <= 16384u &&
++                           std::memcmp(u.code, narrow.data(), narrow.size() * 4) == 0;
++    if (u.n == 1) ++g_kicks;
++    gif::transfer(narrow_2d ? (1 | gif::kWidescreen2d) : 1, buffer, count);
+ }
+ 
+ // A VU branch that reads an integer register the instruction right before it
+@@ -800,6 +807,8 @@ void kick(int unit, std::uint32_t address) {
+ }
+ 
+ std::uint32_t top(int unit) { return g_top[unit]; }
++
++std::uint64_t kicks() { return g_kicks; }
+ std::uint32_t itop(int unit) { return g_itop[unit]; }
+ 
+ ProgramFn lookup(std::uint32_t address);
+@@ -896,13 +905,16 @@ bool g_chaining = false;
+ std::int64_t g_chained = -1;
+ std::uint64_t g_last_key = 0;
+ 
++void run_exact(int n, std::uint32_t address);
++
+ void interpret(int unit, std::uint32_t pc) {
+     if (unit == 1 && g_capture) {
+         *g_capture = pc;
+         return;
+     }
+     if (unit != 1) {
+-        run_entry(unit, pc);
++        // a compiled VU0 program handing an instruction it has no code for to the interpreter
++        run_exact(unit, pc);
+         return;
+     }
+     if (g_chaining) {
+@@ -1132,12 +1144,143 @@ void run_fast(int n, std::uint32_t address) {
+     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+ }
+ 
++void run_unit(int n, std::uint32_t address);
++
++// Development measurement (PS2_VU0_TIME): time spent in VU0 programs, every 300 frames.
+ void run(int n, std::uint32_t address) {
++    static const bool timed = std::getenv("PS2_VU0_TIME") != nullptr;
++    if (!timed || n != 0) {
++        run_unit(n, address);
++        return;
++    }
++    static std::uint64_t calls = 0, ns = 0, last_frame = 0;
++    static std::unordered_map<std::uint32_t, std::uint64_t> by_entry;
++    const auto t0 = std::chrono::steady_clock::now();
++    run_unit(n, address);
++    ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++    ++calls;
++    ++by_entry[address & 4095u];
++    const std::uint64_t frame = frame_count();
++    if (frame >= last_frame + 300) {
++        if (last_frame)
++            std::fprintf(stderr, "[vu0-time] frames %llu-%llu: %llu calls, %.1f ms (%.2f ms/frame), %zu entries\n", static_cast<unsigned long long>(last_frame),
++                         static_cast<unsigned long long>(frame), static_cast<unsigned long long>(calls), ns / 1e6, ns / 1e6 / static_cast<double>(frame - last_frame), by_entry.size());
++        last_frame = frame;
++        calls = ns = 0;
++        by_entry.clear();
++    }
++}
++
++void run_exact(int n, std::uint32_t address);
++
++// VU0's compiled microprograms (vurecomp --vu0), by the same key as VU1's: the code reachable
++// from the entry. An entry is looked up again only after VU0's code changes.
++std::unordered_map<std::uint64_t, ProgramFn> g_programs0;
++struct Vu0Entry {
++    std::uint32_t generation = 0;
++    ProgramFn function = nullptr;
++};
++Vu0Entry g_vu0_entries[512];
++
++void register_programs_vu0(const Program *programs, std::uint32_t count) {
++    for (std::uint32_t i = 0; i < count; ++i)
++        if (programs[i].function) g_programs0[programs[i].key] = programs[i].function;
++}
++
++ProgramFn lookup_vu0(std::uint32_t address) {
++    Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
++    if (e.generation == g_generation[0]) return e.function;
++    e.generation = g_generation[0];
++    const std::uint64_t key = program_key(g_vu0_code, reachable(g_vu0_code, 4095u, address & 4095u), address & 4095u);
++    const auto it = g_programs0.find(key);
++    e.function = it == g_programs0.end() ? nullptr : it->second;
++    // Porting work: PS2_VU0_RECORD=dir saves VU0's code for every entry with no compiled program,
++    // as vurecomp --vu0 takes it (and --dev-vu-recipe turns into a recipe).
++    static const char *record = std::getenv("PS2_VU0_RECORD");
++    if (!e.function && record) {
++        char name[64];
++        std::snprintf(name, sizeof name, "%016llX_%03X.bin", static_cast<unsigned long long>(key), address & 4095u);
++        const std::filesystem::path path = std::filesystem::path(record) / name;
++        if (!std::filesystem::exists(path)) {
++            std::filesystem::create_directories(record);
++            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(g_vu0_code), 4096);
++            std::fprintf(stderr, "[vu0] recorded %s\n", name);
++        }
++    }
++    return e.function;
++}
++
++// A VU0 microprogram: compiled when one was built for this code, else interpreted. PS2_VU0_CHECK
++// runs both from the same state on every call and reports where they differ (the compiled
++// result is kept); PS2_VU0_CHECK=fast compares with the fast interpreter VU1 uses instead of the
++// exact one (the two differ in the last bit of some results). PS2_VU_INTERPRET interprets everything.
++void run_vu0(std::uint32_t address) {
++    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
++    static const bool check = std::getenv("PS2_VU0_CHECK") != nullptr;
++    const ProgramFn fn = interpret_only ? nullptr : lookup_vu0(address);
++    if (!fn) {
++        run_exact(0, address);
++        return;
++    }
++    if (!check) {
++        fn(g_cpu.vu0, g_vu0_mem);
++        return;
++    }
++    static std::uint64_t calls = 0, mismatches = 0;
++    static std::uint8_t before_mem[4096], compiled_mem[4096];
++    const Vu0Regs before = g_cpu.vu0;
++    std::memcpy(before_mem, g_vu0_mem, sizeof before_mem);
++    fn(g_cpu.vu0, g_vu0_mem);
++    const Vu0Regs compiled = g_cpu.vu0;
++    std::memcpy(compiled_mem, g_vu0_mem, sizeof compiled_mem);
++    g_cpu.vu0 = before;
++    std::memcpy(g_vu0_mem, before_mem, sizeof before_mem);
++    static const bool against_fast = std::string(std::getenv("PS2_VU0_CHECK")) == "fast";
++    if (against_fast) run_fast(0, address);
++    else run_exact(0, address);
++    ++calls;
++    if (std::memcmp(&compiled, &g_cpu.vu0, sizeof compiled) != 0 || std::memcmp(compiled_mem, g_vu0_mem, sizeof compiled_mem) != 0) {
++        if (++mismatches <= 20) {
++            int vf = -1, vi = -1, byte = -1;
++            for (int i = 0; i < 32 && vf < 0; ++i)
++                if (std::memcmp(&compiled.vf[i], &g_cpu.vu0.vf[i], 16) != 0) vf = i;
++            for (int i = 0; i < 16 && vi < 0; ++i)
++                if (compiled.vi[i] != g_cpu.vu0.vi[i]) vi = i;
++            for (int i = 0; i < 4096 && byte < 0; ++i)
++                if (compiled_mem[i] != g_vu0_mem[i]) byte = i;
++            const Vu0Regs &x = g_cpu.vu0;
++            std::fprintf(stderr, "[vu0-check] entry %03X: vf%d vi%d acc %d q/p/i/r %d flags %d tpc %u/%u mem byte %d\n", address & 4095u, vf, vi,
++                         std::memcmp(&compiled.acc, &x.acc, 16) != 0, compiled.q != x.q || compiled.p != x.p || compiled.i != x.i || compiled.r != x.r,
++                         compiled.mac != x.mac || compiled.status != x.status || compiled.clip != x.clip, compiled.tpc, x.tpc, byte);
++            const auto show = [](const char *what, const Reg128 &a, const Reg128 &b) {
++                std::fprintf(stderr, "    %s compiled %08X %08X %08X %08X reference %08X %08X %08X %08X\n", what, a.w[0], a.w[1], a.w[2], a.w[3], b.w[0], b.w[1], b.w[2], b.w[3]);
++            };
++            if (vf >= 0) show("vf", compiled.vf[vf], x.vf[vf]);
++            if (std::memcmp(&compiled.acc, &x.acc, 16) != 0) show("acc", compiled.acc, x.acc);
++            std::fprintf(stderr, "    mac %04X/%04X status %03X/%03X clip %06X/%06X\n", compiled.mac, x.mac, compiled.status, x.status, compiled.clip, x.clip);
++        }
++    }
++    if (calls % 2000 == 0)
++        std::fprintf(stderr, "[vu0-check] %llu calls compared, %llu differ\n", static_cast<unsigned long long>(calls), static_cast<unsigned long long>(mismatches));
++    g_cpu.vu0 = compiled;
++    std::memcpy(g_vu0_mem, compiled_mem, sizeof compiled_mem);
++}
++
++void run_unit(int n, std::uint32_t address) {
+     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
+     if (n == 1 && !exact) {
+         interpret(n, address);
+         return;
+     }
++    if (n == 0 && !exact) {
++        run_vu0(address);
++        return;
++    }
++    run_exact(n, address);
++}
++
++// The reference interpreter, one instruction pair at a time (VU0's, and VU1's with PS2_VU_EXACT).
++void run_exact(int n, std::uint32_t address) {
+     Unit u = unit_of(n);
+     Vu0Regs &r = *u.regs;
+     vuops::FlagPipe pipe;
+diff --git a/runtime/src/vu_micro.hpp b/runtime/src/vu_micro.hpp
+index 3143074..df57c83 100644
+--- a/runtime/src/vu_micro.hpp
++++ b/runtime/src/vu_micro.hpp
+@@ -3,6 +3,7 @@
+ #include "ps2/cpu.hpp"
+ 
+ #include <cstdint>
++#include <vector>
+ 
+ namespace ps2::state {
+ class Stream;
+@@ -18,6 +19,8 @@ std::uint32_t tpc(int unit);
+ void set_tops(int unit, std::uint32_t top, std::uint32_t itop);
+ void code_changed(int unit);
+ Vu0Regs &regs(int unit);
++// How many packets VU1 has kicked to the GIF so far (the GS counts them the same way: gs::begin_kick).
++std::uint64_t kicks();
+ std::uint64_t interpreted_calls();
+ 
+ }

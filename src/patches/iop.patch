@@ -1,0 +1,1058 @@
+diff --git a/recomp/ioprecomp.cpp b/recomp/ioprecomp.cpp
+new file mode 100644
+index 0000000..939b1b5
+--- /dev/null
++++ b/recomp/ioprecomp.cpp
+@@ -0,0 +1,403 @@
++// ioprecomp: translates IOP modules (MIPS R3000A) to C++ blocks for the runtime's IOP dispatch.
++//
++// Input: a folder of NAME_BASE.bin files, each a module's text relocated to the hex address BASE
++// it loads at (the launcher's build relocates the disc's modules with the runtime's own loader).
++// Output: iop_NNN.cpp with the blocks and iop_table.cpp registering them (register_generated_iop).
++//
++// A block is a straight run of instructions: it starts where control can arrive (the text's
++// start, branch and jump targets, the instruction after a branch's delay slot or after a
++// syscall) and ends at a branch with its delay slot, a syscall, a status register write, the
++// next such start, or an instruction left to the interpreter (the import stubs the loader
++// rewrites, unknown opcodes, a branch in a delay slot). Each instruction does what the
++// runtime's interpreter does with it, including the checks for a pending thread switch, so
++// that the two can be swapped at any block boundary.
++//
++// A block can stop early only after a store, when a thread switch has become pending; the thread
++// later resumes at the next instruction. Each such instruction is an entry into the block too (the
++// block jumps there and counts only what it runs), so a resumed thread stays in translated code.
++#include "ps2/iop_gen.hpp"
++
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <format>
++#include <fstream>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++struct Module {
++    std::string name;
++    std::uint32_t base;
++    std::vector<std::uint8_t> text;
++};
++
++enum class Kind { Plain, Store, Branch, Jump, JumpReg, Syscall, Status, Stop };
++
++struct Insn {
++    Kind kind = Kind::Stop;
++    std::uint32_t target = 0;  // Branch, Jump
++};
++
++std::uint32_t word(const Module &m, std::uint32_t pc) {
++    std::uint32_t w;
++    std::memcpy(&w, m.text.data() + (pc - m.base), 4);
++    return w;
++}
++
++std::int32_t simm(std::uint32_t w) { return static_cast<std::int16_t>(w & 0xFFFFu); }
++
++Insn classify(std::uint32_t w, std::uint32_t pc) {
++    Insn i;
++    const std::uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
++    const std::uint32_t branch_target = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2);
++    switch (op) {
++    case 0x00:
++        switch (w & 63u) {
++        case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: case 0x0D: case 0x0F:
++        case 0x10: case 0x11: case 0x12: case 0x13: case 0x18: case 0x19: case 0x1A: case 0x1B:
++        case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x2A: case 0x2B:
++            i.kind = Kind::Plain;
++            break;
++        case 0x08: case 0x09: i.kind = Kind::JumpReg; break;
++        case 0x0C: i.kind = Kind::Syscall; break;
++        default: break;
++        }
++        break;
++    case 0x01: i.kind = Kind::Branch; i.target = branch_target; break;
++    case 0x02: case 0x03: i.kind = Kind::Jump; i.target = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
++    case 0x04: case 0x05: case 0x06: case 0x07: i.kind = Kind::Branch; i.target = branch_target; break;
++    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: i.kind = Kind::Plain; break;
++    case 0x10:
++        if (rs == 4 && ((w >> 11) & 31u) == 12u) i.kind = Kind::Status;
++        else i.kind = Kind::Plain;
++        break;
++    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x2F: i.kind = Kind::Plain; break;
++    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2E: i.kind = Kind::Store; break;
++    default: break;  // COP2, the runtime's native-call opcode, unknown: the interpreter's
++    }
++    (void)rt;
++    return i;
++}
++
++std::string hex(std::uint32_t v) { return std::format("0x{:08X}u", v); }
++std::string reg(std::uint32_t n) { return std::format("r[{}]", n); }
++std::string addr(std::uint32_t w) { return std::format("r[{}] + {}", (w >> 21) & 31u, hex(static_cast<std::uint32_t>(simm(w)))); }
++
++// The C++ for one instruction that is not a branch, a jump, a syscall or a status write.
++std::string plain(std::uint32_t w, std::uint32_t pc) {
++    const std::uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u, rd = (w >> 11) & 31u, sa = (w >> 6) & 31u;
++    const std::string Rs = reg(rs), Rt = reg(rt), Rd = reg(rd);
++    const auto set = [](std::uint32_t dst, const std::string &value) { return dst ? std::format("r[{}] = {}; ", dst, value) : std::string(); };
++    if (op == 0x00) {
++        switch (w & 63u) {
++        case 0x00: return set(rd, std::format("{} << {}", Rt, sa));
++        case 0x02: return set(rd, std::format("{} >> {}", Rt, sa));
++        case 0x03: return set(rd, std::format("static_cast<std::uint32_t>(static_cast<std::int32_t>({}) >> {})", Rt, sa));
++        case 0x04: return set(rd, std::format("{} << ({} & 31u)", Rt, Rs));
++        case 0x06: return set(rd, std::format("{} >> ({} & 31u)", Rt, Rs));
++        case 0x07: return set(rd, std::format("static_cast<std::uint32_t>(static_cast<std::int32_t>({}) >> ({} & 31u))", Rt, Rs));
++        case 0x0D: return std::format("gen::brk({}); ", hex(pc));
++        case 0x0F: return "";
++        case 0x10: return set(rd, "c.hi");
++        case 0x11: return std::format("c.hi = {}; ", Rs);
++        case 0x12: return set(rd, "c.lo");
++        case 0x13: return std::format("c.lo = {}; ", Rs);
++        case 0x18:
++            return std::format("{{ const std::int64_t p = static_cast<std::int64_t>(static_cast<std::int32_t>({})) * static_cast<std::int32_t>({}); "
++                               "c.lo = static_cast<std::uint32_t>(p); c.hi = static_cast<std::uint32_t>(static_cast<std::uint64_t>(p) >> 32); }} ",
++                               Rs, Rt);
++        case 0x19:
++            return std::format("{{ const std::uint64_t p = static_cast<std::uint64_t>({}) * {}; c.lo = static_cast<std::uint32_t>(p); c.hi = static_cast<std::uint32_t>(p >> 32); }} ",
++                               Rs, Rt);
++        case 0x1A:
++            return std::format("{{ const auto n = static_cast<std::int32_t>({}), d = static_cast<std::int32_t>({}); "
++                               "if (d == 0) {{ c.lo = n < 0 ? 1u : 0xFFFFFFFFu; c.hi = static_cast<std::uint32_t>(n); }} "
++                               "else if (n == INT32_MIN && d == -1) {{ c.lo = static_cast<std::uint32_t>(INT32_MIN); c.hi = 0; }} "
++                               "else {{ c.lo = static_cast<std::uint32_t>(n / d); c.hi = static_cast<std::uint32_t>(n % d); }} }} ",
++                               Rs, Rt);
++        case 0x1B:
++            return std::format("if ({1} == 0) {{ c.lo = 0xFFFFFFFFu; c.hi = {0}; }} else {{ c.lo = {0} / {1}; c.hi = {0} % {1}; }} ", Rs, Rt);
++        case 0x20: case 0x21: return set(rd, std::format("{} + {}", Rs, Rt));
++        case 0x22: case 0x23: return set(rd, std::format("{} - {}", Rs, Rt));
++        case 0x24: return set(rd, std::format("{} & {}", Rs, Rt));
++        case 0x25: return set(rd, std::format("{} | {}", Rs, Rt));
++        case 0x26: return set(rd, std::format("{} ^ {}", Rs, Rt));
++        case 0x27: return set(rd, std::format("~({} | {})", Rs, Rt));
++        case 0x2A: return set(rd, std::format("static_cast<std::int32_t>({}) < static_cast<std::int32_t>({}) ? 1u : 0u", Rs, Rt));
++        case 0x2B: return set(rd, std::format("{} < {} ? 1u : 0u", Rs, Rt));
++        default: return "";
++        }
++    }
++    const std::uint32_t imm = w & 0xFFFFu;
++    const std::string sext = hex(static_cast<std::uint32_t>(simm(w)));
++    switch (op) {
++    case 0x08: case 0x09: return set(rt, std::format("{} + {}", Rs, sext));
++    case 0x0A: return set(rt, std::format("static_cast<std::int32_t>({}) < {} ? 1u : 0u", Rs, simm(w)));
++    case 0x0B: return set(rt, std::format("{} < {} ? 1u : 0u", Rs, sext));
++    case 0x0C: return set(rt, std::format("{} & {}u", Rs, imm));
++    case 0x0D: return set(rt, std::format("{} | {}u", Rs, imm));
++    case 0x0E: return set(rt, std::format("{} ^ {}u", Rs, imm));
++    case 0x0F: return set(rt, hex(w << 16));
++    case 0x10:
++        if (rs == 0) {
++            const char *v = rd == 12 ? "c.status" : rd == 13 ? "c.cause" : rd == 14 ? "c.epc" : rd == 15 ? "0x1Fu" : "0u";
++            return set(rt, v);
++        }
++        if (rs == 4) {
++            if (rd == 13) return std::format("c.cause = {}; ", Rt);
++            if (rd == 14) return std::format("c.epc = {}; ", Rt);
++            return "";
++        }
++        if ((w & 63u) == 0x10) return "c.status = (c.status & ~0xFu) | ((c.status >> 2) & 0xFu); ";
++        return "";
++    case 0x20: return rt ? set(rt, std::format("static_cast<std::uint32_t>(static_cast<std::int8_t>(gen::ld8({})))", addr(w))) : std::format("gen::ld8({}); ", addr(w));
++    case 0x21: return rt ? set(rt, std::format("static_cast<std::uint32_t>(static_cast<std::int16_t>(gen::ld16({})))", addr(w))) : std::format("gen::ld16({}); ", addr(w));
++    case 0x23: return rt ? set(rt, std::format("gen::ld32({})", addr(w))) : std::format("gen::ld32({}); ", addr(w));
++    case 0x24: return rt ? set(rt, std::format("gen::ld8({})", addr(w))) : std::format("gen::ld8({}); ", addr(w));
++    case 0x25: return rt ? set(rt, std::format("gen::ld16({})", addr(w))) : std::format("gen::ld16({}); ", addr(w));
++    case 0x22:
++        return std::format("{{ const std::uint32_t a = {}, shift = (3u - (a & 3u)) * 8u; const std::uint32_t mem = gen::ld32(a & ~3u); {}(void)mem; }} ", addr(w),
++                           set(rt, std::format("(mem << shift) | (shift ? ({} & ((1u << shift) - 1u)) : 0u)", Rt)));
++    case 0x26:
++        return std::format("{{ const std::uint32_t a = {}, shift = (a & 3u) * 8u; const std::uint32_t mem = gen::ld32(a & ~3u); {}(void)mem; }} ", addr(w),
++                           set(rt, std::format("(mem >> shift) | (shift ? ({} & ~(0xFFFFFFFFu >> shift)) : 0u)", Rt)));
++    case 0x28: return std::format("gen::st8({}, {}); ", addr(w), Rt);
++    case 0x29: return std::format("gen::st16({}, {}); ", addr(w), Rt);
++    case 0x2B: return std::format("gen::st32({}, {}); ", addr(w), Rt);
++    case 0x2A:
++        return std::format("{{ const std::uint32_t a = {}, shift = (3u - (a & 3u)) * 8u; const std::uint32_t mem = gen::ld32(a & ~3u); "
++                           "gen::st32(a & ~3u, ({} >> shift) | (shift ? (mem & ~(0xFFFFFFFFu >> shift)) : 0u)); }} ",
++                           addr(w), Rt);
++    case 0x2E:
++        return std::format("{{ const std::uint32_t a = {}, shift = (a & 3u) * 8u; const std::uint32_t mem = gen::ld32(a & ~3u); "
++                           "gen::st32(a & ~3u, ({} << shift) | (shift ? (mem & ((1u << shift) - 1u)) : 0u)); }} ",
++                           addr(w), Rt);
++    case 0x2F: return "";
++    default: return "";
++    }
++}
++
++// The condition of a conditional branch, read before its delay slot runs.
++std::string condition(std::uint32_t w) {
++    const std::uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
++    switch (op) {
++    case 0x01: return (rt & 1u) ? std::format("static_cast<std::int32_t>(r[{}]) >= 0", rs) : std::format("static_cast<std::int32_t>(r[{}]) < 0", rs);
++    case 0x04: return std::format("r[{}] == r[{}]", rs, rt);
++    case 0x05: return std::format("r[{}] != r[{}]", rs, rt);
++    case 0x06: return std::format("static_cast<std::int32_t>(r[{}]) <= 0", rs);
++    default: return std::format("static_cast<std::int32_t>(r[{}]) > 0", rs);
++    }
++}
++
++struct Block {
++    std::uint32_t pc, length;
++    std::string name, body;
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> entries;  // (pc, instructions before it): resumes after a store, called starts
++};
++
++std::vector<Block> translate(const Module &m) {
++    const std::uint32_t end = m.base + static_cast<std::uint32_t>(m.text.size() & ~3u);
++    const std::uint32_t count = (end - m.base) / 4;
++    std::vector<bool> excluded(count, false);
++    // import stub tables (rewritten by the loader) and export tables (addresses, not code)
++    for (std::uint32_t pc = m.base; pc + 4 <= end; pc += 4) {
++        const std::uint32_t w = word(m, pc);
++        if (w == 0x41E00000u && pc + 20 <= end) {
++            std::uint32_t stub = pc + 20;
++            while (stub + 8 <= end && word(m, stub) == 0x03E00008u && (word(m, stub + 4) & 0xFFFF0000u) == 0x24000000u) stub += 8;
++            for (std::uint32_t a = pc; a < stub; a += 4) excluded[(a - m.base) / 4] = true;
++        } else if (w == 0x41C00000u && pc + 20 <= end) {
++            std::uint32_t a = pc + 20;
++            while (a + 4 <= end && word(m, a)) a += 4;
++            for (std::uint32_t x = pc; x < std::min(a + 4, end); x += 4) excluded[(x - m.base) / 4] = true;
++        }
++    }
++    const auto ok = [&](std::uint32_t pc) { return pc >= m.base && pc + 4 <= end && !excluded[(pc - m.base) / 4]; };
++    std::set<std::uint32_t> leaders{m.base};
++    for (std::uint32_t pc = m.base; pc + 4 <= end; pc += 4) {
++        if (!ok(pc)) continue;
++        const std::uint32_t w = word(m, pc);
++        const Insn i = classify(w, pc);
++        if (i.kind == Kind::Branch || i.kind == Kind::Jump) {
++            if (ok(i.target) && (i.target & 3u) == 0) leaders.insert(i.target);
++        }
++        if (i.kind == Kind::Branch || i.kind == Kind::Jump || i.kind == Kind::JumpReg) leaders.insert(pc + 8);
++        if (i.kind == Kind::Syscall || i.kind == Kind::Status || i.kind == Kind::Stop) leaders.insert(pc + 4);
++        // a word holding an address in this text: a function pointer (a thread, an RPC handler)
++        if (w >= m.base && w < end && (w & 3u) == 0) leaders.insert(w);
++    }
++    // Function starts reached in ways the leaders above miss: through an address the code builds (a
++    // lui, then an addiu or ori: a thread, a callback, an interrupt handler), or from outside (the
++    // module's start routine, which the loader calls): the first instruction after the padding that
++    // follows a jr ra and its delay slot. They become entries into the block they fall in, like the
++    // resume points, so the blocks themselves stay as they are.
++    std::set<std::uint32_t> called;
++    {
++        std::uint32_t upper[32] = {};
++        bool known[32] = {};
++        for (std::uint32_t pc = m.base; pc + 4 <= end; pc += 4) {
++            if (!ok(pc)) continue;
++            const std::uint32_t w = word(m, pc), op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
++            if (op == 0x0F) {
++                upper[rt] = w << 16;
++                known[rt] = true;
++            } else if ((op == 0x09 || op == 0x0D) && known[rs]) {
++                const std::uint32_t v = op == 0x09 ? upper[rs] + static_cast<std::uint32_t>(simm(w)) : upper[rs] | (w & 0xFFFFu);
++                if (ok(v) && (v & 3u) == 0) called.insert(v);
++            }
++            if (w == 0x03E00008u) {
++                std::uint32_t a = pc + 8;
++                while (ok(a) && word(m, a) == 0) a += 4;
++                if (a > pc + 8 && ok(a)) called.insert(a);
++            }
++        }
++    }
++    std::vector<Block> blocks;
++    for (const std::uint32_t start : leaders) {
++        if (!ok(start)) continue;
++        std::string body;
++        std::uint32_t pc = start, n = 0;
++        bool closed = false;
++        std::vector<std::pair<std::uint32_t, std::uint32_t>> entries;
++        bool resume_here = false;  // the previous instruction was a store: a thread may resume here
++        while (!closed && n < 256) {
++            if (!ok(pc) || (pc != start && leaders.count(pc))) break;
++            const std::uint32_t w = word(m, pc);
++            const Insn i = classify(w, pc);
++            if (i.kind == Kind::Stop) break;
++            if (i.kind == Kind::Branch || i.kind == Kind::Jump || i.kind == Kind::JumpReg) {
++                const std::uint32_t slot = pc + 4;
++                if (!ok(slot)) break;
++                const std::uint32_t sw = word(m, slot);
++                const Kind sk = classify(sw, slot).kind;
++                if (sk != Kind::Plain && sk != Kind::Store) break;  // the interpreter runs this pair
++                if (pc != start && (resume_here || called.count(pc))) {
++                    entries.push_back({pc, n});
++                    body += std::format("  e{}:\n", n);
++                }
++                std::string head, target;
++                const std::uint32_t op = w >> 26, rs = (w >> 21) & 31u, rd = (w >> 11) & 31u, rt = (w >> 16) & 31u;
++                if (i.kind == Kind::Branch) {
++                    head = std::format("const bool taken = {}; ", condition(w));
++                    if (op == 0x01 && (rt & 0x1Eu) == 0x10u) head += std::format("r[31] = {}; ", hex(pc + 8));
++                    target = std::format("taken ? {} : {}", hex(i.target), hex(pc + 8));
++                } else if (i.kind == Kind::Jump) {
++                    if (op == 0x03) head = std::format("r[31] = {}; ", hex(pc + 8));
++                    target = hex(i.target);
++                } else {
++                    head = std::format("const std::uint32_t to = r[{}]; ", rs);
++                    if ((w & 63u) == 0x09 && rd) head += std::format("r[{}] = {}; ", rd, hex(pc + 8));
++                    target = "to";
++                }
++                n += 2;
++                body += std::format("    {{ {}{}c.pc = {}; c.npc = c.pc + 4u; return {}u - skip; }}\n", head, plain(sw, slot), target, n);
++                closed = true;
++                break;
++            }
++            if (pc != start && (resume_here || called.count(pc))) {
++                entries.push_back({pc, n});
++                body += std::format("  e{}:\n", n);
++            }
++            resume_here = i.kind == Kind::Store;
++            ++n;
++            if (i.kind == Kind::Syscall) {
++                body += std::format("    c.pc = {}; c.npc = {}; gen::syscall(c, {}); return {}u - skip;\n", hex(pc + 4), hex(pc + 8), hex(pc), n);
++                closed = true;
++                break;
++            }
++            if (i.kind == Kind::Status) {
++                body += std::format("    c.pc = {}; c.npc = {}; gen::set_status(c, r[{}]); return {}u - skip;\n", hex(pc + 4), hex(pc + 8), (w >> 16) & 31u, n);
++                closed = true;
++                break;
++            }
++            body += "    " + plain(w, pc);
++            if (i.kind == Kind::Store) body += std::format("if (gen::switch_pending()) {{ c.pc = {}; c.npc = {}; return {}u - skip; }}", hex(pc + 4), hex(pc + 8), n);
++            body += "\n";
++            pc += 4;
++        }
++        if (!n) continue;
++        if (!closed) body += std::format("    c.pc = {}; c.npc = {}; return {}u - skip;\n", hex(pc), hex(pc + 4), n);
++        std::string prologue = "    std::uint32_t skip = 0;\n";
++        if (!entries.empty()) {
++            prologue += std::format("    if (c.pc != {}) {{\n        switch (c.pc) {{\n", hex(start));
++            for (const auto &[at, before] : entries) prologue += std::format("        case {}: skip = {}u; goto e{};\n", hex(at), before, before);
++            prologue += "        default: break;\n        }\n    }\n";
++        }
++        std::string id;
++        for (const char ch : m.name) id += std::isalnum(static_cast<unsigned char>(ch)) ? ch : '_';
++        blocks.push_back({start, n, std::format("iop_{}_{:08X}", id, start), prologue + body, entries});
++    }
++    return blocks;
++}
++
++}
++
++int main(int argc, char **argv) {
++    if (argc < 3) {
++        std::fprintf(stderr, "usage: ioprecomp <relocated modules dir> <out dir>\n");
++        return 1;
++    }
++    const fs::path in_dir = argv[1], out_dir = argv[2];
++    std::vector<Module> modules;
++    if (fs::exists(in_dir))
++        for (const auto &e : fs::directory_iterator(in_dir)) {
++            if (e.path().extension() != ".bin") continue;
++            const std::string stem = e.path().stem().string();
++            const auto underscore = stem.rfind('_');
++            if (underscore == std::string::npos) continue;
++            Module m{stem.substr(0, underscore), static_cast<std::uint32_t>(std::stoul(stem.substr(underscore + 1), nullptr, 16)), {}};
++            std::ifstream f(e.path(), std::ios::binary);
++            m.text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++            modules.push_back(std::move(m));
++        }
++    std::sort(modules.begin(), modules.end(), [](const Module &a, const Module &b) { return a.base < b.base; });
++    fs::create_directories(out_dir);
++    for (const auto &e : fs::directory_iterator(out_dir))
++        if (e.path().filename().string().rfind("iop_", 0) == 0) fs::remove(e.path());
++    const std::string head = "#include \"ps2/iop_gen.hpp\"\n\n#include <cstdint>\n\nnamespace gen_iop {\n\nusing namespace ps2::iop;\n\n";
++    std::string table = head, registration;
++    std::size_t file = 0, total_blocks = 0, total_insns = 0, total_entries = 0;
++    for (const Module &m : modules) {
++        const std::vector<Block> blocks = translate(m);
++        constexpr std::size_t kPerFile = 400;
++        for (std::size_t first = 0; first < blocks.size(); first += kPerFile) {
++            std::string text = head;
++            for (std::size_t i = first; i < std::min(blocks.size(), first + kPerFile); ++i)
++                text += std::format("std::uint32_t {}(Cpu &c) {{\n    std::uint32_t *r = c.r;\n{}}}\n\n", blocks[i].name, blocks[i].body);
++            text += "}\n";
++            std::ofstream(out_dir / std::format("iop_{:03}.cpp", file++)) << text;
++        }
++        std::string id;
++        for (const char ch : m.name) id += std::isalnum(static_cast<unsigned char>(ch)) ? ch : '_';
++        for (const Block &b : blocks) table += std::format("std::uint32_t {}(Cpu &c);\n", b.name);
++        table += std::format("const gen::Block kBlocks_{}[] = {{\n", id);
++        std::size_t rows = 0;
++        for (const Block &b : blocks) {
++            table += std::format("    {{0x{:08X}u, {}u, {}}},\n", b.pc, b.length, b.name);
++            for (const auto &[at, before] : b.entries) table += std::format("    {{0x{:08X}u, {}u, {}}},\n", at, b.length - before, b.name);
++            rows += 1 + b.entries.size();
++        }
++        if (blocks.empty()) table += "    {0, 0, nullptr},\n";
++        table += "};\n\n";
++        registration += std::format("    ps2::iop::gen::register_module({{\"{}\", 0x{:08X}u, {}u, 0x{:016X}ull, gen_iop::kBlocks_{}, {}u}});\n", m.name, m.base, m.text.size(), ps2::iop::gen::code_hash(m.text.data(), m.text.size()), id, rows);
++        total_blocks += blocks.size();
++        std::size_t entries = 0;
++        for (const Block &b : blocks) {
++            total_insns += b.length;
++            entries += b.entries.size();
++        }
++        total_entries += entries;
++        std::printf("%s at 0x%08X: %zu blocks, %zu resume entries\n", m.name.c_str(), m.base, blocks.size(), entries);
++    }
++    table += "}\n\nvoid register_generated_iop() {\n" + registration + "}\n";
++    std::ofstream(out_dir / "iop_table.cpp") << table;
++    std::printf("%zu IOP modules, %zu blocks (%zu more entries to resume at), %zu instructions\n", modules.size(), total_blocks, total_entries, total_insns);
++    return 0;
++}
+diff --git a/runtime/include/ps2/iop_gen.hpp b/runtime/include/ps2/iop_gen.hpp
+new file mode 100644
+index 0000000..dc1f0a3
+--- /dev/null
++++ b/runtime/include/ps2/iop_gen.hpp
+@@ -0,0 +1,91 @@
++#pragma once
++// What the IOP modules' translated code (ioprecomp) uses from the runtime: the IOP's registers,
++// its memory and the kernel calls that can switch threads. Each block is a run of the module's
++// instructions that the interpreter's dispatch loop calls in place of interpreting them.
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace ps2::iop {
++
++struct Cpu {
++    std::uint32_t r[32];
++    std::uint32_t hi, lo;
++    std::uint32_t pc, npc;
++    std::uint32_t status, cause, epc;
++};
++
++// A module's text relocated to base, as the loader leaves it before linking its imports: what
++// the launcher's build translates (false if data is no IOP module). Runtime only.
++bool relocated_text(const std::vector<std::uint8_t> &data, std::uint32_t base, std::vector<std::uint8_t> &text);
++
++namespace gen {
++
++// Memory and kernel access for translated blocks (they also keep PS2_IOP_CHECK's write journal).
++std::uint32_t ld8(std::uint32_t a);
++std::uint32_t ld16(std::uint32_t a);
++std::uint32_t ld32(std::uint32_t a);
++void st8(std::uint32_t a, std::uint32_t v);
++void st16(std::uint32_t a, std::uint32_t v);
++void st32(std::uint32_t a, std::uint32_t v);
++bool switch_pending();
++void syscall(Cpu &c, std::uint32_t pc);
++void set_status(Cpu &c, std::uint32_t value);
++void brk(std::uint32_t pc);
++
++// A block runs from its first instruction with c.pc on it and c.npc right after, and leaves
++// c.pc/c.npc on the next instruction to run. It returns how many instructions it ran: all of
++// them, or fewer when a store made a thread switch pending.
++using BlockFn = std::uint32_t (*)(Cpu &c);
++
++struct Block {
++    std::uint32_t pc;
++    std::uint32_t length;
++    BlockFn fn;
++};
++
++// One module's translated code, valid when the module is loaded at base and its text, import
++// stubs left out, hashes to hash (see code_hash).
++struct Module {
++    const char *name;
++    std::uint32_t base, text_size;
++    std::uint64_t hash;
++    const Block *blocks;
++    std::uint32_t count;
++};
++
++void register_module(const Module &m);
++
++// FNV-1a over a module's text with its import stub tables left out: the loader rewrites those
++// stubs (to jumps or native calls), so the hash is the same before and after linking.
++inline std::uint64_t code_hash(const std::uint8_t *text, std::size_t size) {
++    const auto word = [&](std::size_t at) {
++        return static_cast<std::uint32_t>(text[at]) | static_cast<std::uint32_t>(text[at + 1]) << 8 | static_cast<std::uint32_t>(text[at + 2]) << 16 |
++               static_cast<std::uint32_t>(text[at + 3]) << 24;
++    };
++    std::uint64_t h = 1469598103934665603ull;
++    std::size_t at = 0;
++    while (at + 4 <= size) {
++        if (word(at) == 0x41E00000u && at + 20 <= size) {
++            std::size_t stub = at + 20;
++            while (stub + 8 <= size) {
++                const std::uint32_t w0 = word(stub), w1 = word(stub + 4);
++                const bool original = w0 == 0x03E00008u && (w1 & 0xFFFF0000u) == 0x24000000u;
++                const bool jump = (w0 >> 26) == 2u && w1 == 0;
++                const bool native = (w0 >> 26) == 0x3Fu && (w1 & 0xFFFF0000u) == 0x24000000u;
++                if (!original && !jump && !native) break;
++                stub += 8;
++            }
++            at = stub;
++            continue;
++        }
++        for (int i = 0; i < 4; ++i) h = (h ^ text[at + static_cast<std::size_t>(i)]) * 1099511628211ull;
++        at += 4;
++    }
++    return h;
++}
++
++}
++
++}
+diff --git a/runtime/src/iop/compiled.cpp b/runtime/src/iop/compiled.cpp
+new file mode 100644
+index 0000000..ed9271c
+--- /dev/null
++++ b/runtime/src/iop/compiled.cpp
+@@ -0,0 +1,119 @@
++// The IOP modules' translated code (ioprecomp, built into game.dll): which blocks are in use, and
++// the memory and kernel calls those blocks make. A module's blocks are used only while it is
++// loaded at the address it was translated for with the same code; anything else is interpreted.
++#include "compiled.hpp"
++
++#include "iop.hpp"
++#include "kernel.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace ps2::iop {
++
++namespace {
++
++std::vector<gen::Module> g_registered;
++std::vector<const gen::Block *> g_table;  // by physical address / 4
++bool g_any = false;
++
++std::vector<JournalEntry> *g_journal = nullptr;
++bool g_touched_io = false;
++
++bool in_ram(std::uint32_t a) { return phys(a) < kRamSize; }
++
++void journal(std::uint32_t a, unsigned size) {
++    if (!g_journal) return;
++    if (!in_ram(a)) {
++        g_touched_io = true;
++        return;
++    }
++    JournalEntry e{a, size, 0, 0};
++    std::memcpy(&e.old, ram_ptr(a), size);
++    g_journal->push_back(e);
++}
++
++}
++
++namespace gen {
++
++void register_module(const Module &m) { g_registered.push_back(m); }
++
++std::uint32_t ld8(std::uint32_t a) {
++    if (g_journal && !in_ram(a)) g_touched_io = true;
++    return read8(a);
++}
++std::uint32_t ld16(std::uint32_t a) {
++    if (g_journal && !in_ram(a)) g_touched_io = true;
++    return read16(a);
++}
++std::uint32_t ld32(std::uint32_t a) {
++    if (g_journal && !in_ram(a)) g_touched_io = true;
++    return read32(a);
++}
++void st8(std::uint32_t a, std::uint32_t v) {
++    journal(a, 1);
++    write8(a, static_cast<std::uint8_t>(v));
++}
++void st16(std::uint32_t a, std::uint32_t v) {
++    journal(a, 2);
++    write16(a, static_cast<std::uint16_t>(v));
++}
++void st32(std::uint32_t a, std::uint32_t v) {
++    journal(a, 4);
++    write32(a, v);
++}
++bool switch_pending() { return kernel::switch_pending(); }
++void syscall(Cpu &c, std::uint32_t pc) {
++    if (g_journal) g_touched_io = true;
++    kernel::syscall(c, pc);
++    c.r[0] = 0;
++}
++void set_status(Cpu &c, std::uint32_t value) {
++    if (g_journal) g_touched_io = true;
++    kernel::set_status(c, value);
++}
++void brk(std::uint32_t pc) { std::fprintf(stderr, "[iop] break at 0x%08X\n", pc); }
++
++}
++
++void refresh_compiled() {
++    static const bool off = std::getenv("PS2_IOP_INTERPRET") || std::getenv("PS2_IOP_PROBE");
++    if (g_table.empty()) g_table.assign(kRamSize / 4, nullptr);
++    else std::fill(g_table.begin(), g_table.end(), nullptr);
++    g_any = false;
++    if (off) return;
++    for (const gen::Module &m : g_registered) {
++        bool loaded = false;
++        for (const auto &[id, mod] : kernel::modules()) loaded = loaded || mod.base == m.base;
++        if (!loaded || m.base + m.text_size > kRamSize) continue;
++        if (gen::code_hash(ram_ptr(m.base), m.text_size) != m.hash) {
++            std::fprintf(stderr, "[iop] %s at 0x%08X is not the code it was translated from: interpreted\n", m.name, m.base);
++            continue;
++        }
++        for (std::uint32_t i = 0; i < m.count; ++i) g_table[(phys(m.blocks[i].pc) & (kRamSize - 1)) >> 2] = &m.blocks[i];
++        g_any = true;
++    }
++}
++
++const gen::Block *compiled_block(std::uint32_t pc) {
++    if (!g_any) return nullptr;
++    const std::uint32_t p = phys(pc);
++    return p < kRamSize ? g_table[p >> 2] : nullptr;
++}
++
++void begin_journal(std::vector<JournalEntry> &entries) {
++    entries.clear();
++    g_journal = &entries;
++    g_touched_io = false;
++}
++
++bool end_journal() {
++    g_journal = nullptr;
++    return !g_touched_io;
++}
++
++}
+diff --git a/runtime/src/iop/compiled.hpp b/runtime/src/iop/compiled.hpp
+new file mode 100644
+index 0000000..1f5c0c6
+--- /dev/null
++++ b/runtime/src/iop/compiled.hpp
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "ps2/iop_gen.hpp"
++
++#include <cstdint>
++#include <vector>
++
++namespace ps2::iop {
++
++// The translated block starting at pc, if its module's code is in use.
++const gen::Block *compiled_block(std::uint32_t pc);
++
++// PS2_IOP_CHECK: a translated block's RAM writes, so the interpreter can rerun it from the same
++// state. end_journal is false when the block touched anything but RAM (hardware, the kernel),
++// which a rerun would repeat.
++struct JournalEntry {
++    std::uint32_t address, size, old, now;
++};
++void begin_journal(std::vector<JournalEntry> &entries);
++bool end_journal();
++
++}
+diff --git a/runtime/src/iop/cpu.cpp b/runtime/src/iop/cpu.cpp
+index da4b3e4..b4e6744 100644
+--- a/runtime/src/iop/cpu.cpp
++++ b/runtime/src/iop/cpu.cpp
+@@ -1,9 +1,12 @@
++#include "compiled.hpp"
+ #include "iop.hpp"
+ #include "kernel.hpp"
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace ps2::iop {
+@@ -58,10 +61,114 @@ std::uint32_t fetch(std::uint32_t pc) {
+     return kernel::fetch_special(pc);
+ }
+ 
++void execute(Cpu &c, std::int64_t &budget);
++
++bool g_interpret_only = false;  // PS2_IOP_CHECK's reference runs
++
++// PS2_IOP_CHECK: a translated block, then the interpreter over the same instructions from the
++// same state; reports where they differ and keeps the interpreter's result. Blocks that touch
++// anything but RAM are run once, translated, as a rerun would repeat their side effects.
++std::uint32_t run_checked(Cpu &c, const gen::Block &b) {
++    static std::vector<JournalEntry> writes;
++    static std::uint64_t checked = 0, skipped = 0, mismatches = 0;
++    const Cpu before = c;
++    begin_journal(writes);
++    const std::uint32_t n = b.fn(c);
++    const bool pure = end_journal();
++    if (!pure || kernel::switch_pending()) {
++        ++skipped;
++        return n;
++    }
++    const Cpu compiled = c;
++    for (JournalEntry &w : writes) std::memcpy(&w.now, ram_ptr(w.address), w.size);
++    for (auto it = writes.rbegin(); it != writes.rend(); ++it) std::memcpy(ram_ptr(it->address), &it->old, it->size);
++    c = before;
++    std::int64_t budget = n;
++    g_interpret_only = true;
++    execute(c, budget);
++    g_interpret_only = false;
++    ++checked;
++    bool memory_same = true;
++    for (const JournalEntry &w : writes) {
++        std::uint32_t now = 0;
++        std::memcpy(&now, ram_ptr(w.address), w.size);
++        memory_same = memory_same && now == w.now;
++    }
++    if (std::memcmp(&compiled, &c, sizeof c) != 0 || !memory_same) {
++        if (++mismatches <= 20) {
++            int reg = -1;
++            for (int i = 0; i < 32 && reg < 0; ++i)
++                if (compiled.r[i] != c.r[i]) reg = i;
++            std::fprintf(stderr, "[iop-check] block 0x%08X (%u instructions): r%d %08X/%08X hi/lo %d pc %08X/%08X npc %08X/%08X cop0 %d memory %s\n", b.pc, n, reg,
++                         reg >= 0 ? compiled.r[reg] : 0u, reg >= 0 ? c.r[reg] : 0u, compiled.hi != c.hi || compiled.lo != c.lo, compiled.pc, c.pc, compiled.npc, c.npc,
++                         compiled.status != c.status || compiled.cause != c.cause || compiled.epc != c.epc, memory_same ? "same" : "differs");
++        }
++    }
++    if ((checked + skipped) % 20000 == 0)
++        std::fprintf(stderr, "[iop-check] %llu blocks compared, %llu differ, %llu not comparable (they touch hardware)\n", static_cast<unsigned long long>(checked),
++                     static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(skipped));
++    return n;
++}
++
++// Development measurement (PS2_IOP_COUNT[=n]): instructions run translated and interpreted, and the
++// addresses interpreted most (outside the native-call stubs), printed every n instructions (50 million
++// when no n is given).
++std::uint64_t g_compiled_count = 0, g_interpreted_count = 0, g_native_calls = 0;
++std::unordered_map<std::uint32_t, std::uint64_t> g_misses;
++
++void report_counts() {
++    std::vector<std::pair<std::uint64_t, std::uint32_t>> top;
++    for (const auto &[pc, n] : g_misses) top.push_back({n, pc});
++    std::sort(top.rbegin(), top.rend());
++    std::fprintf(stderr, "[iop-count] %llu translated, %llu interpreted, %llu native calls:", static_cast<unsigned long long>(g_compiled_count),
++                 static_cast<unsigned long long>(g_interpreted_count), static_cast<unsigned long long>(g_native_calls));
++    for (std::size_t i = 0; i < top.size() && i < 12; ++i) std::fprintf(stderr, " %08X:%llu", top[i].second, static_cast<unsigned long long>(top[i].first));
++    std::fprintf(stderr, "\n");
++}
++
+ void execute(Cpu &c, std::int64_t &budget) {
+     static const bool probing = load_probes();
++    static const bool check = std::getenv("PS2_IOP_CHECK") != nullptr;
++    static const char *const count_spec = std::getenv("PS2_IOP_COUNT");
++    static const bool counting = count_spec != nullptr;
++    static const std::uint64_t count_every = count_spec && std::strtoull(count_spec, nullptr, 10) ? std::strtoull(count_spec, nullptr, 10) : 50'000'000ull;
++    if (counting && g_compiled_count + g_interpreted_count > count_every) {
++        report_counts();
++        g_compiled_count = g_interpreted_count = g_native_calls = 0;
++        g_misses.clear();
++    }
+     while (budget-- > 0) {
+         const std::uint32_t pc = c.pc;
++        // The module's translated code from here, unless pc is a branch's delay slot: the same
++        // instructions and thread switches as below. A block may run past the slice's end (the
++        // scheduler counts that time), as the IOP's real timing has no slices to keep.
++        if (const gen::Block *b = g_interpret_only ? nullptr : compiled_block(pc); b && c.npc == pc + 4) {
++            const std::uint32_t n = check ? run_checked(c, *b) : b->fn(c);
++            budget -= static_cast<std::int64_t>(n) - 1;
++            if (counting) g_compiled_count += n;
++            if (kernel::switch_pending()) return;
++            continue;
++        }
++        // A linked import stub, "j export; nop": a call into another module's library, followed
++        // directly.
++        if (!g_interpret_only && c.npc == pc + 4) {
++            const std::uint32_t w = fetch(pc);
++            if ((w >> 26) == 2u && fetch(pc + 4) == 0) {
++                c.pc = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2);
++                c.npc = c.pc + 4;
++                budget -= 1;
++                if (counting) g_compiled_count += 2;
++                continue;
++            }
++        }
++        if (counting && !g_interpret_only) {
++            if (fetch(pc) >> 26 == kHleOpcode) {
++                ++g_native_calls;
++            } else {
++                ++g_interpreted_count;
++                if (g_misses.size() < 100000) ++g_misses[pc];
++            }
++        }
+         if (probing) {
+             const std::uint32_t a = pc & (kRamSize - 1);
+             if (g_probes[a >> 5] & (1u << ((a >> 2) & 7u))) probe(c, pc);
+diff --git a/runtime/src/iop/iop.hpp b/runtime/src/iop/iop.hpp
+index 275374b..3941b78 100644
+--- a/runtime/src/iop/iop.hpp
++++ b/runtime/src/iop/iop.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "ps2/iop_gen.hpp"
++
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
+@@ -20,13 +22,6 @@ inline constexpr std::uint32_t kHleOpcode = 0x3Fu;
+ 
+ extern std::uint8_t g_ram[];
+ 
+-struct Cpu {
+-    std::uint32_t r[32];
+-    std::uint32_t hi, lo;
+-    std::uint32_t pc, npc;
+-    std::uint32_t status, cause, epc;
+-};
+-
+ extern Cpu g_cpu;
+ 
+ inline std::uint32_t phys(std::uint32_t a) { return a & 0x1FFFFFFFu; }
+@@ -62,6 +57,9 @@ using HleFunction = std::function<void(Cpu &)>;
+ std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleFunction function);
+ void call_hle(Cpu &c, std::uint32_t id);
+ 
++// The console clock as sceCdCLOCK: status, then seconds, minutes, hours, 0, day, month, year (BCD, Japan time).
++void read_clock(std::uint8_t out[8]);
++
+ void reset();
+ void run(std::uint64_t ee_cycles);
+ std::uint64_t cycles();
+@@ -75,6 +73,8 @@ std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std
+                                 std::function<void(int, int)> done = {});
+ // modload's LoadModuleBuffer and StartModule: link a module without running it, then run its start routine
+ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::string &path);
++// The translated module code to use after modules load, unload or a state is restored.
++void refresh_compiled();
+ bool start_module(int id, const std::string &args, std::function<void(int, int)> done);
+ void set_trace(bool modules, bool hle);
+ 
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 9349970..90c0a09 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -1,4 +1,6 @@
+ #include "kernel.hpp"
++#include "mcserv.hpp"
++#include "padman.hpp"
+ 
+ #include "hw.hpp"
+ #include "io.hpp"
+@@ -580,6 +582,7 @@ void call_hle(Cpu &c, std::uint32_t id) {
+ void reset() {
+     hw::reset();
+     kernel::boot();
++    refresh_compiled();
+ }
+ 
+ std::uint64_t cycles() { return kernel::g_now; }
+@@ -629,7 +632,10 @@ void run(std::uint64_t ee_cycles) {
+         if (budget <= 0) budget = 1;
+         const std::int64_t given = budget;
+         execute(g_cpu, budget);
+-        g_now += static_cast<std::uint64_t>(std::max<std::int64_t>(1, given - std::max<std::int64_t>(0, budget)));
++        // A slice that ran out ends with budget -1; translated blocks may run past its end,
++        // and that time is counted too.
++        const std::int64_t used = budget < 0 ? given - budget - 1 : given - budget;
++        g_now += static_cast<std::uint64_t>(std::max<std::int64_t>(1, used));
+     }
+ }
+ 
+@@ -708,10 +714,43 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
+     const int id = g_next_module++;
+     g_modules[id] = Module{id, name, base, total, base + entry, base + gp};
+     g_module_paths[id] = path;
++    refresh_compiled();
+     if (g_trace_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X size 0x%X entry 0x%08X\n", id, name.c_str(), base, total, base + entry);
+     return id;
+ }
+ 
++bool relocated_text(const std::vector<std::uint8_t> &data, std::uint32_t base, std::vector<std::uint8_t> &text) {
++    using namespace kernel;
++    if (data.size() < 52 || std::memcmp(data.data(), "\x7f" "ELF", 4) != 0) return false;
++    const Elf elf{data};
++    const std::uint16_t type = elf.u16(16);
++    const std::uint32_t phoff = elf.u32(28);
++    const std::uint16_t phnum = elf.u16(44), phentsize = elf.u16(42);
++    std::uint32_t iopmod = 0, load_off = 0, load_size = 0, mem_size = 0;
++    for (std::uint32_t i = 0; i < phnum; ++i) {
++        const std::size_t ph = phoff + i * phentsize;
++        const std::uint32_t ptype = elf.u32(ph);
++        if (ptype == 0x70000080u) iopmod = elf.u32(ph + 4);
++        if (ptype == 1 && !load_size) {
++            load_off = elf.u32(ph + 4);
++            load_size = elf.u32(ph + 16);
++            mem_size = elf.u32(ph + 20);
++        }
++    }
++    if (!iopmod || !load_size) return false;
++    const std::uint32_t text_size = elf.u32(iopmod + 12);
++    const std::uint32_t total = std::max(mem_size, text_size + elf.u32(iopmod + 16) + elf.u32(iopmod + 20));
++    if (base + total > kRamSize || text_size > total) return false;
++    // relocate in IOP memory, as link_module does, keeping what was there
++    const std::vector<std::uint8_t> saved(ram_ptr(base), ram_ptr(base) + total);
++    std::memset(ram_ptr(base), 0, total);
++    std::memcpy(ram_ptr(base), data.data() + load_off, load_size);
++    relocate(elf, base, total, type == 0xFF81u);
++    text.assign(ram_ptr(base), ram_ptr(base) + text_size);
++    std::memcpy(ram_ptr(base), saved.data(), total);
++    return true;
++}
++
+ bool start_module(int id, const std::string &args, std::function<void(int, int)> done) {
+     using namespace kernel;
+     auto found = g_modules.find(id);
+@@ -746,6 +785,7 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
+         if ((result & 3u) == 1u) {
+             const Module &m = g_modules[id];
+             free(m.base);
++            refresh_compiled();
+         }
+     };
+     start_thread(tid, static_cast<std::uint32_t>(argv.size()), argv_at);
+@@ -846,10 +886,13 @@ void state(ps2::state::Stream &s) {
+     kernel::libs_state(s);
+     kernel::cdvd_state(s);
+     kernel::cdvdfsv_state(s);
++    if (s.version() >= 8) padman::state(s);
++    if (s.version() >= 9) mcserv::state(s);
+     hw::state(s);
+     sio2::state(s);
+     spu2::state(s);
+     io::state(s);
++    if (!s.saving()) refresh_compiled();
+ }
+ 
+ }
+diff --git a/runtime/src/iop/kernel.hpp b/runtime/src/iop/kernel.hpp
+index 396e6f8..ba62cbc 100644
+--- a/runtime/src/iop/kernel.hpp
++++ b/runtime/src/iop/kernel.hpp
+@@ -65,6 +65,7 @@ enum JobKind : std::uint32_t {
+     kJobFsvIopRead,
+     kJobSifDmaCallback,
+     kJobSifReply,
++    kJobPadmanFrame,
+     kJobCount
+ };
+ struct Job {
+diff --git a/runtime/src/iop/libs.cpp b/runtime/src/iop/libs.cpp
+index 68bc21b..e4b5393 100644
+--- a/runtime/src/iop/libs.cpp
++++ b/runtime/src/iop/libs.cpp
+@@ -1,4 +1,5 @@
+ #include "kernel.hpp"
++#include "padman.hpp"
+ 
+ #include "hw.hpp"
+ 
+@@ -6,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <deque>
+ #include <map>
+ #include <set>
+@@ -1388,6 +1390,7 @@ namespace ps2::iop {
+ void vblank(bool start) {
+     hw::raise_interrupt(start ? 0u : 11u);
+     kernel::vblank_edge(start);
++    if (start) padman::vblank();
+ }
+ 
+ }
+diff --git a/runtime/src/iop/sif.cpp b/runtime/src/iop/sif.cpp
+index 710e6b3..d1503fd 100644
+--- a/runtime/src/iop/sif.cpp
++++ b/runtime/src/iop/sif.cpp
+@@ -1,5 +1,8 @@
+ #include "sif.hpp"
+ 
++#include "mcserv.hpp"
++#include "padman.hpp"
++
+ #include "../hw.hpp"
+ #include "iop.hpp"
+ #include "io.hpp"
+@@ -152,6 +155,31 @@ void call(const std::uint8_t *packet) {
+     Call c;
+     std::memcpy(&c, packet, sizeof c);
+     const std::uint32_t server = c.server_data ^ kServerXor;
++    // Development measurement (PS2_TRACE_RPC): the calls the game makes per server and function,
++    // every 300 frames, with their sizes.
++    if (static const bool trace = std::getenv("PS2_TRACE_RPC") != nullptr; trace) {
++        static std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<std::uint64_t, std::uint64_t>> counts;
++        static std::uint64_t last = 0;
++        auto &e = counts[{server, c.rpc_number}];
++        ++e.first;
++        e.second += c.send_size;
++        if (c.send_size) {
++            std::fprintf(stderr, "[rpc-data] f%llu %08X fn %u %u B:", static_cast<unsigned long long>(frame_count()), server, c.rpc_number, c.send_size);
++            for (std::uint32_t k = 0; k < std::min(c.send_size, 48u); k += 4) std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(g_data_addr + k));
++            std::fprintf(stderr, "\n");
++        }
++        const std::uint64_t frame = frame_count();
++        if (frame >= last + 300) {
++            if (last) {
++                std::fprintf(stderr, "[rpc] frames %llu-%llu:", static_cast<unsigned long long>(last), static_cast<unsigned long long>(frame));
++                for (const auto &[k, v] : counts)
++                    std::fprintf(stderr, " %08X/%u x%llu (%llu B)", k.first, k.second, static_cast<unsigned long long>(v.first), static_cast<unsigned long long>(v.second));
++                std::fprintf(stderr, "\n");
++            }
++            last = frame;
++            counts.clear();
++        }
++    }
+     auto it = g_servers.find(server);
+     if (it == g_servers.end()) {
+         std::fprintf(stderr, "[sif] call %u to unknown server 0x%08X\n", c.rpc_number, server);
+@@ -770,6 +798,32 @@ std::uint32_t set_dma(std::uint32_t transfers, std::uint32_t count) {
+             // carries the rest of its last quadword. Sound drivers keep a ready flag there.
+             const std::uint32_t moved = std::min({(size + 15u) & ~15u, iop::kRamSize - (iop::phys(dst) & (iop::kRamSize - 1)), kRamSize - src});
+             std::memcpy(iop::ram_ptr(dst), g_ram + src, moved);
++            // Development measurement (PS2_TRACE_RPC): data the game copies into IOP memory.
++            if (static const bool trace = std::getenv("PS2_TRACE_RPC") != nullptr; trace) {
++                static std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> counts;
++                static std::uint64_t last = 0;
++                static int dumps = 0;
++                auto &e = counts[dst];
++                ++e.first;
++                e.second += size;
++                if (dumps < 6 && size >= 16 && frame_count() > 100) {
++                    ++dumps;
++                    std::fprintf(stderr, "[sifdma] to 0x%08X %u bytes:", dst, size);
++                    for (std::uint32_t k = 0; k < std::min(size, 64u); k += 4) std::fprintf(stderr, " %08X", ee_read<std::uint32_t>(src + k));
++                    std::fprintf(stderr, "\n");
++                }
++                const std::uint64_t frame = frame_count();
++                if (frame >= last + 300) {
++                    if (last) {
++                        std::fprintf(stderr, "[sifdma] frames %llu-%llu:", static_cast<unsigned long long>(last), static_cast<unsigned long long>(frame));
++                        for (const auto &[d, v] : counts)
++                            std::fprintf(stderr, " 0x%08X x%llu (%llu B)", d, static_cast<unsigned long long>(v.first), static_cast<unsigned long long>(v.second));
++                        std::fprintf(stderr, "\n");
++                    }
++                    last = frame;
++                    counts.clear();
++                }
++            }
+         }
+     }
+     g_ee_dma_done = std::max(g_ee_dma_done, now()) + 256u + bytes * 2u;
+@@ -854,6 +908,8 @@ void install_sif() {
+     sif::install_iop_side();
+     sif::install_servers();
+     install_cdvdfsv();
++    padman::install();
++    mcserv::install();
+ }
+ 
+ }

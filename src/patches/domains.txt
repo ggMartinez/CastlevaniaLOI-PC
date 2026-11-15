@@ -1,0 +1,20 @@
+# Which patch file in src\patches holds each changed file of tools\ps2-web-recomp, by the part of the
+# port it belongs to (ROADMAP.md's parts where there is one). A whole file goes to one patch: a file
+# that serves several parts goes to its main one. Paths are as in tools\ps2-web-recomp, with
+# PowerShell wildcards (* also crosses folders); the first line that matches wins. A changed file no
+# line matches goes to other.patch, and update-patch.ps1 says so: add it here.
+#
+# patch             files
+build               CMakeLists.txt
+game-code           recomp/codegen.* recomp/main.cpp recomp/vurecomp.cpp runtime/include/ps2/generated.hpp runtime/include/ps2/vu_ops.hpp runtime/src/dispatch.cpp
+iop                 recomp/ioprecomp.cpp runtime/include/ps2/iop_gen.hpp runtime/src/iop/compiled.* runtime/src/iop/cpu.cpp runtime/src/iop/iop.hpp runtime/src/iop/kernel.* runtime/src/iop/libs.cpp runtime/src/iop/sif.cpp
+memory-card         runtime/src/iop/mcfs.* runtime/src/iop/mcserv.* tests/mcfs_test.cpp
+controller          runtime/src/iop/padman.* runtime/src/iop/sio2.*
+disc                runtime/include/ps2/disc.hpp runtime/src/disc.cpp runtime/src/iop/cdvd*
+sound               runtime/src/iop/spu2.cpp
+camera              runtime/include/ps2/camera.hpp runtime/src/camera.cpp
+graphics-options    runtime/include/ps2/graphics.hpp runtime/src/graphics.cpp host/graphics_ui.* runtime/src/gs/gpu/effects.wgsl tests/graphics_settings_test.cpp
+rendering-native    runtime/src/gs/native/* tests/native_*.cpp tests/render_*.py
+rendering           runtime/src/gs/* tests/gs_swizzle_test.cpp
+ee-core             runtime/include/ps2/memory.hpp runtime/include/ps2/system.hpp runtime/src/kernel.cpp runtime/src/memory.cpp runtime/src/system.cpp runtime/src/dmac.cpp runtime/src/vif.* runtime/src/vu_micro.*
+windows             host/*

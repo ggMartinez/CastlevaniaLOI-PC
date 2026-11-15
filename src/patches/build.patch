@@ -1,0 +1,223 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6765f07..75db361 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+ set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
+ 
++if(WIN32)
++    # Keep <windows.h> from defining min/max and pulling in more than the runtime needs.
++    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
++endif()
++
+ if(EMSCRIPTEN)
+     add_compile_options(-msimd128 -mtail-call -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -pthread)
+     add_link_options(-msimd128 -mtail-call -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -pthread)
+@@ -23,12 +28,37 @@ if(NOT EMSCRIPTEN)
+ 
+     add_executable(vujit_dump recomp/vujit_dump.cpp runtime/src/vu_jit.cpp)
+     target_include_directories(vujit_dump PRIVATE runtime/include runtime/src)
++    add_executable(graphics_settings_test tests/graphics_settings_test.cpp runtime/src/graphics.cpp)
++    target_include_directories(graphics_settings_test PRIVATE runtime/include)
++    target_compile_options(graphics_settings_test PRIVATE -Wall -Wextra)
++    add_executable(mcfs_test tests/mcfs_test.cpp runtime/src/iop/mcfs.cpp)
++    add_executable(gs_swizzle_test tests/gs_swizzle_test.cpp runtime/src/gs/swizzle.cpp)
++    target_include_directories(gs_swizzle_test PRIVATE runtime/src runtime/include)
++    target_compile_options(gs_swizzle_test PRIVATE -Wall -Wextra)
++    add_executable(native_convert_test tests/native_convert_test.cpp runtime/src/gs/native/convert.cpp)
++    target_include_directories(native_convert_test PRIVATE runtime/src runtime/include)
++    target_compile_options(native_convert_test PRIVATE -Wall -Wextra)
++    add_executable(native_texture_test tests/native_texture_test.cpp runtime/src/gs/native/texture.cpp runtime/src/gs/swizzle.cpp)
++    target_include_directories(native_texture_test PRIVATE runtime/src runtime/include)
++    target_compile_options(native_texture_test PRIVATE -Wall -Wextra)
++    add_executable(native_interpolate_test tests/native_interpolate_test.cpp runtime/src/gs/native/interpolate.cpp)
++    target_include_directories(native_interpolate_test PRIVATE runtime/src runtime/include)
++    target_compile_options(native_interpolate_test PRIVATE -Wall -Wextra)
++    add_executable(native_ranges_test tests/native_ranges_test.cpp runtime/src/gs/native/ranges.cpp)
++    target_include_directories(native_ranges_test PRIVATE runtime/src runtime/include)
++    target_compile_options(native_ranges_test PRIVATE -Wall -Wextra)
++    target_include_directories(mcfs_test PRIVATE runtime/src)
++    target_compile_options(mcfs_test PRIVATE -Wall -Wextra)
+     add_executable(vurecomp recomp/vurecomp.cpp)
++    add_executable(ioprecomp recomp/ioprecomp.cpp)
++    target_include_directories(ioprecomp PRIVATE runtime/include)
++    target_compile_options(ioprecomp PRIVATE -Wall -Wextra)
+     target_include_directories(vurecomp PRIVATE runtime/include)
+     target_compile_options(vurecomp PRIVATE -Wall -Wextra)
+ endif()
+ 
+ add_library(ps2runtime STATIC
++    runtime/src/graphics.cpp
+     runtime/src/memory.cpp
+     runtime/src/dispatch.cpp
+     runtime/src/system.cpp
+@@ -43,10 +73,12 @@ add_library(ps2runtime STATIC
+     runtime/src/vu_jit_web.cpp
+     runtime/src/ipu/ipu.cpp
+     runtime/src/gs/gs.cpp
++    runtime/src/gs/swizzle.cpp
+     runtime/src/gs/gif.cpp
+     runtime/src/gs/queue.cpp
+     runtime/src/gs/raster.cpp
+     runtime/src/iop/cpu.cpp
++    runtime/src/iop/compiled.cpp
+     runtime/src/iop/kernel.cpp
+     runtime/src/iop/libs.cpp
+     runtime/src/iop/hw.cpp
+@@ -55,12 +87,27 @@ add_library(ps2runtime STATIC
+     runtime/src/iop/io.cpp
+     runtime/src/iop/cdvd.cpp
+     runtime/src/iop/sif.cpp
+-    runtime/src/iop/cdvdfsv.cpp)
++    runtime/src/iop/cdvdfsv.cpp
++    runtime/src/camera.cpp
++    runtime/src/iop/padman.cpp
++    runtime/src/iop/mcfs.cpp
++    runtime/src/iop/mcserv.cpp)
+ target_include_directories(ps2runtime PUBLIC runtime/include)
+ target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
+ 
+ set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
+-if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
++if(WIN32)
++    # The Windows release links against the DLL's import library and ships wgpu_native.dll beside the runner.
++    if(MINGW)
++        set(PS2_WGPU_LIB "${PS2_WGPU_DIR}/lib/libwgpu_native.dll.a")
++    else()
++        set(PS2_WGPU_LIB "${PS2_WGPU_DIR}/lib/wgpu_native.dll.lib")
++    endif()
++    set(PS2_WGPU_DLL "${PS2_WGPU_DIR}/lib/wgpu_native.dll")
++else()
++    set(PS2_WGPU_LIB "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
++endif()
++if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_LIB}")
+     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
+     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
+         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+@@ -69,22 +116,52 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
+         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
+-    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}")
++    set(PS2_EFFECTS_WGSL "${CMAKE_BINARY_DIR}/effects_wgsl.cpp")
++    add_custom_command(OUTPUT "${PS2_EFFECTS_WGSL}"
++        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/effects.wgsl -DOUT=${PS2_EFFECTS_WGSL} -DNAME=kEffectsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
++        DEPENDS runtime/src/gs/gpu/effects.wgsl cmake/embed.cmake)
++    set(PS2_NATIVE_WGSL "${CMAKE_BINARY_DIR}/native_wgsl.cpp")
++    set(PS2_NATIVE_WGSL_DUAL "${CMAKE_BINARY_DIR}/native_dual_wgsl.cpp")
++    add_custom_command(OUTPUT "${PS2_NATIVE_WGSL}" "${PS2_NATIVE_WGSL_DUAL}"
++        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/native/native.wgsl -DOUT=${PS2_NATIVE_WGSL} -DNAME=kNativeShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
++        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/native/native_dual.wgsl -DOUT=${PS2_NATIVE_WGSL_DUAL} -DNAME=kNativeDualShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
++        DEPENDS runtime/src/gs/native/native.wgsl runtime/src/gs/native/native_dual.wgsl cmake/embed.cmake)
++    target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" "${PS2_EFFECTS_WGSL}"
++        runtime/src/gs/native/convert.cpp runtime/src/gs/native/interpolate.cpp runtime/src/gs/native/ranges.cpp runtime/src/gs/native/renderer.cpp runtime/src/gs/native/texture.cpp
++        "${PS2_NATIVE_WGSL}" "${PS2_NATIVE_WGSL_DUAL}")
+     target_compile_definitions(ps2runtime PUBLIC PS2_GPU)
+     if(EMSCRIPTEN)
+         target_compile_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
+         target_link_options(ps2runtime PUBLIC --use-port=emdawnwebgpu)
+     else()
+         target_include_directories(ps2runtime PRIVATE "${PS2_WGPU_DIR}/include")
+-        target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_DIR}/lib/libwgpu_native.a" dl pthread m)
++        if(WIN32)
++            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_LIB}")
++        else()
++            target_link_libraries(ps2runtime PUBLIC "${PS2_WGPU_LIB}" dl pthread m)
++        endif()
+         if(APPLE)
+             target_link_libraries(ps2runtime PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework IOSurface" objc)
+         endif()
+     endif()
+ endif()
+ 
++# On Windows the runner is built once without any game code and loads it from game.dll, which a
++# player builds from their own disc; the runner exports the runtime for that DLL to import.
++option(PS2_GAME_DLL "Build the runner without game code and load it from game.dll" ${WIN32})
+ if(PS2_GENERATED)
+     file(GLOB PS2_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/*.cpp")
++endif()
++
++if(PS2_GENERATED AND PS2_GAME_DLL)
++    add_library(game SHARED ${PS2_UNITS} host/game_entry.cpp)
++    target_compile_definitions(game PRIVATE PS2_GAME_DLL)
++    target_include_directories(game PRIVATE "${PS2_GENERATED}" runtime/include)
++    target_compile_options(game PRIVATE -Wno-unused-label -Wno-unused-variable)
++    set_target_properties(game PROPERTIES PREFIX "")
++endif()
++
++if(PS2_GENERATED AND NOT PS2_GAME_DLL)
+     add_library(ps2game STATIC ${PS2_UNITS})
+     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
+     target_link_libraries(ps2game PUBLIC ps2runtime)
+@@ -109,9 +186,25 @@ if(PS2_GENERATED)
+         set_target_properties(ps2web PROPERTIES SUFFIX ".html" LINK_DEPENDS ${CMAKE_SOURCE_DIR}/web/shell.html)
+         return()
+     endif()
++endif()
+ 
++if((PS2_GENERATED OR PS2_GAME_DLL) AND NOT EMSCRIPTEN)
+     add_executable(ps2run host/main.cpp)
+-    target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
++    if(PS2_GAME_DLL)
++        target_compile_definitions(ps2run PRIVATE PS2_GAME_DLL)
++        # game.dll imports from the runner by its file name, so the name is fixed at build time.
++        set(PS2_RUNNER_NAME "ps2run" CACHE STRING "File name (without .exe) of the runner")
++        set_target_properties(ps2run PROPERTIES ENABLE_EXPORTS ON OUTPUT_NAME "${PS2_RUNNER_NAME}")
++        # Every runtime object goes in, so whatever a game's code calls is there to export.
++        target_link_libraries(ps2run PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,ps2runtime>")
++        # lld's MinGW auto-export already leaves out libc++, libunwind and the C runtime.
++        target_link_options(ps2run PRIVATE -Wl,--export-all-symbols)
++        if(TARGET game)
++            target_link_libraries(game PRIVATE ps2run)
++        endif()
++    else()
++        target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
++    endif()
+     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+         target_sources(ps2run PRIVATE host/profile.cpp)
+         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
+@@ -121,5 +214,43 @@ if(PS2_GENERATED)
+         target_sources(ps2run PRIVATE host/window.cpp)
+         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
+         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
++        # A game port's launcher (launcher.cpp, builder.cpp, windows.rc) lives outside this tree;
++        # with it and Dear ImGui, the Windows runner opens the launcher when started without arguments.
++        set(PS2_LAUNCHER_DIR "" CACHE PATH "Folder with the game port's launcher sources")
++        set(PS2_IMGUI_DIR "" CACHE PATH "Dear ImGui source folder, needed by the launcher")
++        option(PS2_LAUNCHER_CONSOLE "Give the launcher a console window for its logs (developer builds)" OFF)
++        if(WIN32 AND PS2_GAME_DLL AND PS2_LAUNCHER_DIR AND PS2_IMGUI_DIR)
++            target_sources(ps2run PRIVATE "${PS2_LAUNCHER_DIR}/launcher.cpp" "${PS2_LAUNCHER_DIR}/builder.cpp" "${PS2_LAUNCHER_DIR}/windows.rc"
++                "${PS2_IMGUI_DIR}/imgui.cpp" "${PS2_IMGUI_DIR}/imgui_draw.cpp" "${PS2_IMGUI_DIR}/imgui_tables.cpp"
++                "${PS2_IMGUI_DIR}/imgui_widgets.cpp" "${PS2_IMGUI_DIR}/backends/imgui_impl_sdl2.cpp"
++                "${PS2_IMGUI_DIR}/backends/imgui_impl_sdlrenderer2.cpp"
++                # the in-game F10 menu: the same options, drawn into the presentation pass
++                host/menu.cpp host/graphics_ui.cpp "${PS2_IMGUI_DIR}/backends/imgui_impl_wgpu.cpp")
++            target_include_directories(ps2run PRIVATE "${PS2_LAUNCHER_DIR}" "${PS2_IMGUI_DIR}" "${PS2_IMGUI_DIR}/backends" host "${PS2_WGPU_DIR}/include")
++            target_compile_definitions(ps2run PRIVATE PS2_LAUNCHER PS2_MENU IMGUI_IMPL_WEBGPU_BACKEND_WGPU)
++            target_link_libraries(ps2run PRIVATE bcrypt comdlg32)
++            if(NOT PS2_LAUNCHER_CONSOLE)
++                # A windowed program: no console opens when a player starts it.
++                target_link_options(ps2run PRIVATE -mwindows)
++            endif()
++            set_source_files_properties("${PS2_LAUNCHER_DIR}/windows.rc" PROPERTIES OBJECT_DEPENDS "${PS2_LAUNCHER_DIR}/windows.manifest")
++        endif()
++        if(WIN32)
++            add_custom_command(TARGET ps2run POST_BUILD
++                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2> $<TARGET_FILE_DIR:ps2run>)
++        endif()
++    endif()
++    if(WIN32)
++        # Linux threads get 8 MB of stack by default and Windows ones 1 MB; the emulation and
++        # VU threads are plain std::threads, which take the size from the executable's header.
++        if(MINGW)
++            target_link_options(ps2run PRIVATE "LINKER:--stack,67108864")
++        else()
++            target_link_options(ps2run PRIVATE "LINKER:/STACK:67108864")
++        endif()
++        if(PS2_WGPU_DLL)
++            add_custom_command(TARGET ps2run POST_BUILD
++                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PS2_WGPU_DLL}" $<TARGET_FILE_DIR:ps2run>)
++        endif()
+     endif()
+ endif()

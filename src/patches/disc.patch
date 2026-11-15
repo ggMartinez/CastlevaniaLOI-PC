@@ -1,0 +1,317 @@
+diff --git a/runtime/include/ps2/disc.hpp b/runtime/include/ps2/disc.hpp
+index 0f1af64..59f34af 100644
+--- a/runtime/include/ps2/disc.hpp
++++ b/runtime/include/ps2/disc.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <filesystem>
+ #include <functional>
+ #include <optional>
+ #include <string>
+@@ -22,6 +23,14 @@ using Probe = std::function<bool(std::uint64_t offset, std::size_t size)>;
+ 
+ bool open(const std::string &path);
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe = {});
++// The disc's files copied out of the image into dir, with dir/layout.txt saying where each sat on
++// the disc (see write_layout): reads by sector become reads of those files, so no image is needed.
++bool open_directory(const std::filesystem::path &dir);
++// Every file and directory on the open disc, by path ("IOP/PADMAN.IRX"), for copying it out.
++std::vector<std::pair<std::string, Entry>> entries();
++// Writes the layout of the open disc, for open_directory.
++bool write_layout(const std::filesystem::path &file);
++inline constexpr const char *kLayoutFile = "layout.txt";
+ bool is_open();
+ bool read(std::uint32_t sector, std::uint32_t count, void *out);
+ bool ready(std::uint32_t sector, std::uint32_t count);
+diff --git a/runtime/src/disc.cpp b/runtime/src/disc.cpp
+index 4491f35..b3353d4 100644
+--- a/runtime/src/disc.cpp
++++ b/runtime/src/disc.cpp
+@@ -4,7 +4,10 @@
+ #include <cctype>
+ #include <cstdio>
+ #include <cstring>
++#include <fstream>
+ #include <map>
++#include <mutex>
++#include <sstream>
+ 
+ namespace ps2::disc {
+ 
+@@ -17,6 +20,66 @@ std::uint64_t g_size = 0;
+ std::uint32_t g_layer1 = 0;
+ std::map<std::string, Entry> g_index;
+ 
++// The extracted disc (open_directory): each file's place on the disc, sorted by sector.
++struct Span {
++    std::uint32_t sector, sectors, size;
++    std::FILE *file;
++};
++std::vector<Span> g_spans;
++std::mutex g_spans_mutex;
++bool g_warned_unmapped = false;
++
++std::FILE *open_read(const std::filesystem::path &p) {
++#if defined(_WIN32)
++    return _wfopen(p.c_str(), L"rb");
++#else
++    return std::fopen(p.c_str(), "rb");
++#endif
++}
++
++void close_spans() {
++    for (const Span &s : g_spans) std::fclose(s.file);
++    g_spans.clear();
++}
++
++// A read of the extracted disc: file bytes where a file sat, zeros past its end and between files.
++std::size_t read_spans(std::uint64_t offset, void *out, std::size_t bytes) {
++    std::lock_guard lock(g_spans_mutex);
++    auto *dst = static_cast<std::uint8_t *>(out);
++    std::size_t done = 0;
++    while (done < bytes) {
++        const std::uint64_t at = offset + done;
++        const auto sector = static_cast<std::uint32_t>(at / kSector);
++        const auto it = std::upper_bound(g_spans.begin(), g_spans.end(), sector, [](std::uint32_t s, const Span &x) { return s < x.sector; });
++        std::size_t chunk;
++        if (it != g_spans.begin() && sector < std::prev(it)->sector + std::prev(it)->sectors) {
++            const Span &s = *std::prev(it);
++            const std::uint64_t in_file = at - static_cast<std::uint64_t>(s.sector) * kSector;
++            chunk = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - done, static_cast<std::uint64_t>(s.sector + s.sectors) * kSector - at));
++            std::size_t got = 0;
++            if (in_file < s.size) {
++#if defined(_WIN32)
++                _fseeki64(s.file, static_cast<long long>(in_file), SEEK_SET);
++#else
++                fseeko(s.file, static_cast<off_t>(in_file), SEEK_SET);
++#endif
++                got = std::fread(dst + done, 1, static_cast<std::size_t>(std::min<std::uint64_t>(chunk, s.size - in_file)), s.file);
++            }
++            std::memset(dst + done + got, 0, chunk - got);
++        } else {
++            const std::uint64_t next = it == g_spans.end() ? ~0ull : static_cast<std::uint64_t>(it->sector) * kSector;
++            chunk = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - done, next - at));
++            std::memset(dst + done, 0, chunk);
++            if (!g_warned_unmapped) {
++                g_warned_unmapped = true;
++                std::fprintf(stderr, "[disc] read of sector %u, which holds no file (the disc's own tables?): zeros (shown once)\n", sector);
++            }
++        }
++        done += chunk;
++    }
++    return bytes;
++}
++
+ std::uint32_t u32(const std::uint8_t *p) {
+     std::uint32_t v;
+     std::memcpy(&v, p, 4);
+@@ -84,6 +147,10 @@ bool open(const std::string &path) {
+ }
+ 
+ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
++    {
++        std::lock_guard lock(g_spans_mutex);
++        close_spans();  // copied files opened before stay locked on Windows otherwise
++    }
+     g_reader = std::move(reader);
+     g_probe = std::move(probe);
+     g_size = size;
+@@ -105,6 +172,64 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
+     return true;
+ }
+ 
++bool open_directory(const std::filesystem::path &dir) {
++    std::ifstream in(dir / kLayoutFile);
++    if (!in) {
++        std::fprintf(stderr, "[disc] %s has no %s\n", dir.string().c_str(), kLayoutFile);
++        return false;
++    }
++    std::lock_guard lock(g_spans_mutex);
++    close_spans();
++    std::map<std::string, Entry> index;
++    std::uint64_t sectors = 0;
++    std::uint32_t layer1 = 0;
++    std::string line;
++    while (std::getline(in, line)) {
++        if (!line.empty() && line.back() == '\r') line.pop_back();
++        if (line.empty() || line[0] == '#') continue;
++        std::istringstream words(line);
++        std::string kind;
++        words >> kind;
++        if (kind == "sectors") words >> sectors;
++        else if (kind == "layer1") words >> layer1;
++        else if (kind == "F" || kind == "D") {
++            Entry e{0, 0, kind == "D"};
++            std::string path;
++            words >> e.sector >> e.size;
++            std::getline(words >> std::ws, path);
++            index[path] = e;
++            if (e.directory) continue;
++            std::FILE *f = open_read(dir / path);
++            if (!f) {
++                std::fprintf(stderr, "[disc] %s is missing from %s\n", path.c_str(), dir.string().c_str());
++                close_spans();
++                return false;
++            }
++            g_spans.push_back({e.sector, (e.size + kSector - 1) / kSector, e.size, f});
++        }
++    }
++    std::sort(g_spans.begin(), g_spans.end(), [](const Span &a, const Span &b) { return a.sector < b.sector; });
++    g_index = std::move(index);
++    g_layer1 = layer1;
++    g_size = sectors * kSector;
++    g_probe = {};
++    g_warned_unmapped = false;
++    g_reader = read_spans;
++    std::fprintf(stderr, "[disc] %s: %zu files extracted from the disc, %llu sectors, layer 1 at %u\n", dir.string().c_str(), g_spans.size(),
++                 static_cast<unsigned long long>(sectors), g_layer1);
++    return true;
++}
++
++std::vector<std::pair<std::string, Entry>> entries() { return {g_index.begin(), g_index.end()}; }
++
++bool write_layout(const std::filesystem::path &file) {
++    std::ofstream out(file, std::ios::trunc);
++    out << "# Where each file sat on the disc, for reads by sector: kind (F file, D directory) sector size path\n";
++    out << "sectors " << g_size / kSector << "\nlayer1 " << g_layer1 << "\n";
++    for (const auto &[path, e] : g_index) out << (e.directory ? "D " : "F ") << e.sector << ' ' << e.size << ' ' << path << '\n';
++    return static_cast<bool>(out);
++}
++
+ bool is_open() { return static_cast<bool>(g_reader); }
+ 
+ bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+diff --git a/runtime/src/iop/cdvd.cpp b/runtime/src/iop/cdvd.cpp
+index 218cbda..ea6e6f7 100644
+--- a/runtime/src/iop/cdvd.cpp
++++ b/runtime/src/iop/cdvd.cpp
+@@ -1,17 +1,38 @@
+ #include "kernel.hpp"
+ 
+ #include "ps2/disc.hpp"
++#include "ps2/system.hpp"
+ 
+ #include "ps2/state.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <ctime>
+ #include <map>
+ #include <memory>
+ 
+ namespace ps2::iop {
+ 
++void read_clock(std::uint8_t out[8]) {
++    // The console's clock keeps Japan time (UTC+9). PS2_FIXED_CLOCK=<unix seconds> starts it at a fixed time
++    // and advances it with the game's frames, so that two runs date their memory card saves the same.
++    static const char *fixed = std::getenv("PS2_FIXED_CLOCK");
++    const std::time_t now = fixed ? static_cast<std::time_t>(std::strtoll(fixed, nullptr, 10) + static_cast<long long>(frame_count() / 60u))
++                                  : std::time(nullptr);
++    const std::time_t japan = now + 9 * 3600;
++    const std::tm *tm = std::gmtime(&japan);
++    const auto bcd = [](int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); };
++    out[0] = 0;
++    out[1] = bcd(tm->tm_sec);
++    out[2] = bcd(tm->tm_min);
++    out[3] = bcd(tm->tm_hour);
++    out[4] = 0;
++    out[5] = bcd(tm->tm_mday);
++    out[6] = bcd(tm->tm_mon + 1);
++    out[7] = bcd(tm->tm_year % 100);
++}
++
+ namespace kernel {
+ 
+ namespace {
+@@ -32,8 +53,6 @@ struct CdState {
+     std::vector<int> sync_waiters;
+ } g_cd;
+ 
+-std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
+-
+ void finish_read() {
+     g_cd.busy = false;
+     for (int id : g_cd.sync_waiters)
+@@ -43,9 +62,9 @@ void finish_read() {
+     if (g_cd.callback) call_guest(g_cd.callback, 1);
+ }
+ 
+-std::uint64_t read_cycles(std::uint32_t sectors) {
+-    return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(250);
+-}
++// A read completes as soon as the host has the data: no imitation of a DVD drive's seek and
++// transfer time, only the short wait that keeps the read asynchronous, as the game expects.
++std::uint64_t read_cycles(std::uint32_t) { return usec_to_cycles(20); }
+ 
+ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, std::uint32_t mode, bool ee_memory);
+ 
+@@ -121,20 +140,14 @@ void install_cdvd() {
+         if (arg(c, 1)) write32(arg(c, 1), 0);
+         c.r[2] = 1;
+     });
+-    def("cdvdman", 24, "sceCdReadClock", [](Cpu &c) {
+-        const std::time_t t = std::time(nullptr);
+-        const std::tm *tm = std::gmtime(&t);
+-        const std::uint32_t p = arg(c, 0);
+-        write8(p + 0, 0);
+-        write8(p + 1, bcd(tm->tm_sec));
+-        write8(p + 2, bcd(tm->tm_min));
+-        write8(p + 3, bcd((tm->tm_hour + 9) % 24));
+-        write8(p + 4, 0);
+-        write8(p + 5, bcd(tm->tm_mday));
+-        write8(p + 6, bcd(tm->tm_mon + 1));
+-        write8(p + 7, bcd(tm->tm_year % 100));
++    const auto read_clock_hle = [](Cpu &c) {
++        std::uint8_t clock[8];
++        read_clock(clock);
++        for (std::uint32_t i = 0; i < 8; ++i) write8(arg(c, 0) + i, clock[i]);
+         c.r[2] = 1;
+-    });
++    };
++    def("cdvdman", 24, "sceCdReadClock", read_clock_hle);
++    def("cdvdman", 51, "sceCdRC", read_clock_hle);  // the same call under its later name (MCMAN uses it to date saves)
+     def("cdvdman", 28, "sceCdStatus", [](Cpu &c) { c.r[2] = g_cd.busy ? 0x06u : 0x0Au; });
+     def("cdvdman", 37, "sceCdCallback", [](Cpu &c) { c.r[2] = g_cd.callback; g_cd.callback = arg(c, 0); });
+     def("cdvdman", 38, "sceCdPause", [](Cpu &c) { c.r[2] = 1; });
+diff --git a/runtime/src/iop/cdvdfsv.cpp b/runtime/src/iop/cdvdfsv.cpp
+index 6487e8d..88b1f4b 100644
+--- a/runtime/src/iop/cdvdfsv.cpp
++++ b/runtime/src/iop/cdvdfsv.cpp
+@@ -17,12 +17,11 @@ namespace {
+ std::uint32_t ee32(std::uint32_t a) { return load<std::uint32_t>(ps2::g_ram + (a & (ps2::kRamSize - 1))); }
+ void set_ee32(std::uint32_t a, std::uint32_t v) { store<std::uint32_t>(ps2::g_ram + (a & (ps2::kRamSize - 1)), v); }
+ 
+-std::uint8_t bcd(int v) { return static_cast<std::uint8_t>(((v / 10) << 4) | (v % 10)); }
+-
+ bool g_streaming = false;
+ std::uint32_t g_stream_pos = 0;
+ 
+-std::uint64_t delay(std::uint32_t sectors) { return usec_to_cycles(400) + static_cast<std::uint64_t>(sectors) * usec_to_cycles(200); }
++// No imitation of the drive's speed (see cdvd.cpp read_cycles): only a short asynchronous wait.
++std::uint64_t delay(std::uint32_t) { return usec_to_cycles(20); }
+ 
+ void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
+     std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
+@@ -64,18 +63,8 @@ void install_cdvdfsv() {
+     sif::register_hle_server(0x80000593u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
+         switch (method) {
+         case 0x01: {
+-            const std::time_t t = std::time(nullptr);
+-            const std::tm *tm = std::gmtime(&t);
+             set_ee32(ret, 1);
+-            std::uint8_t *clock = ps2::g_ram + ret + 4;
+-            clock[0] = 0;
+-            clock[1] = bcd(tm->tm_sec);
+-            clock[2] = bcd(tm->tm_min);
+-            clock[3] = bcd((tm->tm_hour + 9) % 24);
+-            clock[4] = 0;
+-            clock[5] = bcd(tm->tm_mday);
+-            clock[6] = bcd(tm->tm_mon + 1);
+-            clock[7] = bcd(tm->tm_year % 100);
++            read_clock(ps2::g_ram + ret + 4);
+             break;
+         }
+         case 0x03: set_ee32(ret, 0x14); break;
