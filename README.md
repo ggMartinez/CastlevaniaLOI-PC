@@ -104,7 +104,7 @@ Other keys:
 
 | Key | |
 |---|---|
-| F8 | Shows or hides the on-screen stats: frame rate and the shortest and longest gap between frames (about 16.7 ms both when smooth), CPU and GPU load, how idle each emulation thread is, memory, queued audio |
+| F8 | Shows or hides the on-screen stats: frame rate and the shortest and longest gap between frames (about 16.7 ms both when smooth), CPU use in all and per thread (ee: the game's code and the PS2 hardware it drives; vu: the VU1 programs; draw: turning the game's drawing into GPU work and showing it; other: sound and the GPU driver), GPU use and video memory (the game's and the whole card's, as Windows measures them), memory, queued audio |
 | F5 | Quick save: the whole machine state, to `savestates\quick.state` beside the executable |
 | F6 | Quick load of that state |
 | F10 | Opens or closes the graphics options; the game pauses while they're open |

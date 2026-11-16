@@ -470,10 +470,10 @@ index 0000000..fd8ca4c
 +}
 diff --git a/runtime/src/gs/native/native.wgsl b/runtime/src/gs/native/native.wgsl
 new file mode 100644
-index 0000000..667e457
+index 0000000..3658cd9
 --- /dev/null
 +++ b/runtime/src/gs/native/native.wgsl
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,312 @@
 +// The native renderer (renderer.cpp): GS primitives drawn as ordinary GPU draws into RGBA16Float targets
 +// whose colour is stored as the GS's bytes / 255 and alpha as the GS's alpha / 128 (so 0x80 is 1.0, as the
 +// GS counts it, and blending by source or destination alpha works with the GPU's own blend factors).
@@ -717,6 +717,42 @@ index 0000000..667e457
 +    return vec4<f32>(0.0);
 +}
 +
++// A target averaged over one PS2 pixel (renderer.cpp's box_of), across (fs_box_x) then down (fs_box_y): each
++// pixel the mean of the target pixels under the PS2 pixel centred on it, edge pixels by the part covered.
++fn box_weight(lo: f32, hi: f32, i: i32) -> f32 {
++    return max(0.0, min(hi, f32(i + 1)) - max(lo, f32(i)));
++}
++
++@fragment
++fn fs_box_x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
++    let size = vec2<i32>(textureDimensions(tex));
++    let lo = pos.x - SX * 0.5;
++    let hi = pos.x + SX * 0.5;
++    var sum = vec4<f32>(0.0);
++    var weight = 0.0;
++    for (var i = i32(floor(lo)); i < i32(ceil(hi)); i++) {
++        let w = box_weight(lo, hi, i);
++        sum += w * textureLoad(tex, vec2<i32>(clamp(i, 0, size.x - 1), i32(pos.y)), 0);
++        weight += w;
++    }
++    return sum / weight;
++}
++
++@fragment
++fn fs_box_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
++    let size = vec2<i32>(textureDimensions(tex));
++    let lo = pos.y - SY * 0.5;
++    let hi = pos.y + SY * 0.5;
++    var sum = vec4<f32>(0.0);
++    var weight = 0.0;
++    for (var i = i32(floor(lo)); i < i32(ceil(hi)); i++) {
++        let w = box_weight(lo, hi, i);
++        sum += w * textureLoad(tex, vec2<i32>(i32(pos.x), clamp(i, 0, size.y - 1)), 0);
++        weight += w;
++    }
++    return sum / weight;
++}
++
 +// The display: the displayed part of a target into the presentation buffer, as packed RGBA8, at the
 +// internal resolution (gs.wgsl's display, from a real target). width x height: the picture's size there.
 +struct Display {
@@ -827,10 +863,10 @@ index 0000000..fe5a3ef
 +}
 diff --git a/runtime/src/gs/native/renderer.cpp b/runtime/src/gs/native/renderer.cpp
 new file mode 100644
-index 0000000..87ee5af
+index 0000000..ec9eff7
 --- /dev/null
 +++ b/runtime/src/gs/native/renderer.cpp
-@@ -0,0 +1,1915 @@
+@@ -0,0 +1,2057 @@
 +#include "renderer.hpp"
 +
 +#include "convert.hpp"
@@ -876,6 +912,7 @@ index 0000000..87ee5af
 +    WGPUTextureView view = nullptr;
 +    std::uint32_t width = 0, height = 0;
 +    WGPUBindGroup group = nullptr;  // as a draw's texture (colour targets)
++    mutable std::uint64_t used = 0;  // the last frame it was drawn into, read or shown (drop_idle_targets)
 +};
 +
 +// A colour target the game has drawn into since the last upload over its memory: a draw whose texture lies
@@ -1003,6 +1040,8 @@ index 0000000..87ee5af
 +std::vector<Live> g_live;
 +std::uint64_t g_live_order = 0;
 +Texture g_copy;  // a target as it was before a batch that reads the target it draws into
++// Targets averaged over one PS2 pixel (box_of), by (fbp, fbw), and the pass between (across only).
++std::map<std::pair<std::uint32_t, std::uint32_t>, Texture> g_boxed, g_box_across;
 +
 +// Frame interpolation (interpolate.hpp): while it is on, each game frame's batches are recorded as they are
 +// flushed, and every target the frame draws into or reads is copied (a snapshot) just before its first use in
@@ -1204,6 +1243,7 @@ index 0000000..87ee5af
 +
 +Texture &texture(std::map<std::pair<std::uint32_t, std::uint32_t>, Texture> &all, std::uint32_t at, std::uint32_t fbw, bool depth) {
 +    Texture &t = all[{at, fbw}];
++    t.used = frame_count();
 +    if (t.texture) return t;
 +    t.width = scaled(std::max<std::uint32_t>(fbw, 1) * 64, g_sx);
 +    t.height = scaled(kTargetHeight, g_sy);
@@ -1244,6 +1284,73 @@ index 0000000..87ee5af
 +    else return false;
 +    return true;
 +}
++
++// box_of's two passes: across, then down (native.wgsl's fs_box_x, fs_box_y; SX and SY are constants).
++WGPURenderPipeline g_box_pipelines[2] = {nullptr, nullptr};
++WGPUPipelineLayout g_box_layout = nullptr;
++
++WGPURenderPipeline box_pipeline(int down) {
++    WGPURenderPipeline &p = g_box_pipelines[down];
++    if (p) return p;
++    if (!g_box_layout) {
++        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
++        pld.bindGroupLayoutCount = 1;
++        pld.bindGroupLayouts = &g_texture_layout;
++        g_box_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
++    }
++    WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
++    ct.format = WGPUTextureFormat_RGBA16Float;
++    WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
++    fs.module = g_module;
++    fs.entryPoint = view(down ? "fs_box_y" : "fs_box_x");
++    WGPUConstantEntry constants[2] = {WGPU_CONSTANT_ENTRY_INIT, WGPU_CONSTANT_ENTRY_INIT};
++    constants[0].key = view("SX");
++    constants[0].value = g_sx;
++    constants[1].key = view("SY");
++    constants[1].value = g_sy;
++    fs.constantCount = 2;
++    fs.constants = constants;
++    fs.targetCount = 1;
++    fs.targets = &ct;
++    WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
++    rd.layout = g_box_layout;
++    rd.vertex.module = g_module;
++    rd.vertex.entryPoint = view("vs_full");
++    rd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
++    rd.primitive.cullMode = WGPUCullMode_None;
++    rd.fragment = &fs;
++    p = wgpuDeviceCreateRenderPipeline(g_device, &rd);
++    return p;
++}
++
++// The top-left width x height target pixels of from averaged over one PS2 pixel, into g_boxed (as a texture
++// group). A target the game reads with bilinear filtering is read from this: its blurs add copies offset by
++// whole PS2 pixels, which at a higher resolution, without it, add up to stripes one PS2 pixel apart.
++WGPUBindGroup box_of(WGPUCommandEncoder enc, const Texture &from, std::pair<std::uint32_t, std::uint32_t> at, std::uint32_t width, std::uint32_t height) {
++    Texture &across = texture(g_box_across, at.first, at.second, false), &boxed = texture(g_boxed, at.first, at.second, false);
++    width = std::min(width, from.width), height = std::min(height, from.height);
++    const Texture *in[2] = {&from, &across}, *out[2] = {&across, &boxed};
++    for (int down = 0; down < 2; ++down) {
++        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++        ca.view = out[down]->view;
++        ca.loadOp = WGPULoadOp_Load;
++        ca.storeOp = WGPUStoreOp_Store;
++        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++        rp.colorAttachmentCount = 1;
++        rp.colorAttachments = &ca;
++        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
++        wgpuRenderPassEncoderSetPipeline(pass, box_pipeline(down));
++        wgpuRenderPassEncoderSetBindGroup(pass, 0, in[down]->group, 0, nullptr);
++        wgpuRenderPassEncoderSetScissorRect(pass, 0, 0, width, height);
++        wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
++        wgpuRenderPassEncoderEnd(pass);
++        wgpuRenderPassEncoderRelease(pass);
++    }
++    return boxed.group;
++}
++
++// A batch that reads another target with bilinear filtering (not a shadow buffer's count).
++bool boxed_read(const Batch &b) { return b.params.source[0] && !(b.params.source[0] & 0x30u) && b.key.linear_mag; }
 +
 +// The destination alpha test's stencil bit from the target's alpha (a copy of it bound as the texture):
 +// cleared everywhere, then set where the alpha's top bit is.
@@ -1828,6 +1935,20 @@ index 0000000..87ee5af
 +        }
 +        Texture &colour = texture(colours, t.fbp, t.fbw, false);
 +        Texture &depth = texture(depths, t.zbp, t.fbw, true);
++        // Above 1x, other targets this pass reads with bilinear filtering, averaged over one PS2 pixel first
++        // (box_of), as far as the batches read them.
++        std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<std::uint32_t, std::uint32_t>> reach;
++        std::map<std::pair<std::uint32_t, std::uint32_t>, WGPUBindGroup> boxed;
++        if (g_sx > 1.0f || g_sy > 1.0f) {
++            for (std::size_t j = i; j < batches.size() && batches[j].target == t; ++j) {
++                const Batch &b = batches[j];
++                if (!boxed_read(b) || (b.read_fbp == t.fbp && b.read_fbw == t.fbw)) continue;
++                auto &r = reach[{b.read_fbp, b.read_fbw}];
++                r.first = std::max(r.first, scaled(b.params.origin[0] + b.params.source[2], g_sx) + 1);
++                r.second = std::max(r.second, scaled(b.params.origin[1] + b.params.source[3], g_sy) + 1);
++            }
++            for (const auto &[at, r] : reach) boxed[at] = box_of(enc, texture(colours, at.first, at.second, false), at, r.first, r.second);
++        }
 +        WGPURenderPassEncoder pass = nullptr;
 +        WGPUBindGroup bound = nullptr;
 +        // The pass's state as last set, so a batch only sets what changes.
@@ -1888,7 +2009,8 @@ index 0000000..87ee5af
 +                group = g_copy.group;
 +                begin();
 +            } else if (b.params.source[0]) {
-+                group = texture(colours, b.read_fbp, b.read_fbw, false).group;
++                const auto found = boxed_read(b) ? boxed.find({b.read_fbp, b.read_fbw}) : boxed.end();
++                group = found != boxed.end() ? found->second : texture(colours, b.read_fbp, b.read_fbw, false).group;
 +            } else if (b.texture) {
 +                if (const Cached *c = cached(b.texture)) group = c->group;
 +            }
@@ -2590,6 +2712,8 @@ index 0000000..87ee5af
 +
 +// The draw pipelines released: made again, with the constants of now, as they're next needed.
 +void drop_pipelines() {
++    for (WGPURenderPipeline &p : g_box_pipelines)
++        if (p) wgpuRenderPipelineRelease(p), p = nullptr;
 +    for (const Pipeline &p : g_pipelines) wgpuRenderPipelineRelease(p.pipeline);
 +    g_pipelines.clear();
 +    g_pipeline_index.clear();
@@ -2605,7 +2729,7 @@ index 0000000..87ee5af
 +        }
 +        all.clear();
 +    };
-+    release(g_colour), release(g_depth), release(g_replay_colour), release(g_replay_depth);
++    release(g_colour), release(g_depth), release(g_replay_colour), release(g_replay_depth), release(g_boxed), release(g_box_across);
 +    for (std::uint32_t i = 0; i < kSlots; ++i) release(g_snap_colour[i]), release(g_snap_depth[i]);
 +}
 +
@@ -2633,6 +2757,58 @@ index 0000000..87ee5af
 +    std::fprintf(stderr, "[native] now %g x %g (%u x %u drawn at %u x %u)\n", g_sx, g_sy, 512u, 448u, scaled(512, g_sx), scaled(448, g_sy));
 +}
 +
++// Once a frame: targets not drawn into, read or shown for 600 frames go, with their copies (snapshots, replay,
++// box_of's). Otherwise every framebuffer the game ever used stayed, several hundred MB each at 4K with its
++// copies: the title's, the menus' and the movies' targets filled video memory. A live one goes into memory
++// first, where a later read finds it, as on a rescale.
++void drop_idle_targets() {
++    constexpr std::uint64_t kIdle = 600;
++    const std::uint64_t now = frame_count();
++    using At = std::pair<std::uint32_t, std::uint32_t>;
++    const auto idle = [&](std::map<At, Texture> &all) {
++        std::vector<At> out;
++        for (auto &[at, t] : all) {
++            t.used = std::min(t.used, now);  // a state from earlier loaded
++            if (t.used + kIdle < now) out.push_back(at);
++        }
++        return out;
++    };
++    const std::vector<At> colours = idle(g_colour), depths = idle(g_depth);
++    if (colours.empty() && depths.empty()) return;
++    std::vector<Live> stored, kept;
++    for (const Live &l : g_live) (std::find(colours.begin(), colours.end(), At{l.fbp, l.fbw}) != colours.end() ? stored : kept).push_back(l);
++    if (!stored.empty()) {
++        g_live = std::move(stored);
++        store_live(g_mem.data());
++        for (const Live &l : g_live) {
++            const auto [first, end] = span(l.fbp, l.fbw, l.psm, l.rows);
++            forget(first, end);
++        }
++        g_live = std::move(kept);
++    }
++    const auto drop = [](std::map<At, Texture> &all, const At &at) {
++        const auto found = all.find(at);
++        if (found == all.end()) return;
++        Texture &t = found->second;
++        if (t.group) wgpuBindGroupRelease(t.group);
++        if (t.view) wgpuTextureViewRelease(t.view);
++        if (t.texture) wgpuTextureDestroy(t.texture), wgpuTextureRelease(t.texture);
++        all.erase(found);
++    };
++    for (const At &at : colours) {
++        drop(g_colour, at), drop(g_replay_colour, at), drop(g_boxed, at), drop(g_box_across, at);
++        for (std::uint32_t i = 0; i < kSlots; ++i) drop(g_snap_colour[i], at);
++    }
++    for (const At &at : depths) {
++        drop(g_depth, at), drop(g_replay_depth, at);
++        for (std::uint32_t i = 0; i < kSlots; ++i) drop(g_snap_depth[i], at);
++    }
++    reset_records();  // the recorded frames' snapshots may be among them
++    if (std::getenv("PS2_NATIVE_LOG"))
++        std::fprintf(stderr, "[native] %llu dropped %zu idle colour and %zu depth targets (%zu and %zu left)\n", static_cast<unsigned long long>(now), colours.size(),
++                     depths.size(), g_colour.size(), g_depth.size());
++}
++
 +void store_targets(std::uint8_t *memory) {
 +    std::lock_guard lock(g_mutex);
 +    if (!g_ready) return;
@@ -2645,6 +2821,7 @@ index 0000000..87ee5af
 +    if (!g_ready) return;
 +    flush();
 +    end_frame();
++    drop_idle_targets();
 +    if (g_rescale.exchange(false)) rescale();
 +    if (const int smooth = g_smooth_wanted.exchange(-1); smooth >= 0 && (smooth == 1) != g_smooth) {
 +        g_smooth = smooth == 1;
@@ -2712,6 +2889,7 @@ index 0000000..87ee5af
 +        if (g_reported.insert(line).second) std::fprintf(stderr, "[native] %llu %s%c", static_cast<unsigned long long>(frame_count()), line.c_str(), 10);
 +    }
 +    if (found == shown_targets.end()) return;
++    found->second.used = frame_count();
 +    std::uint32_t out_w = 0, out_h = 0;
 +    output_size(src.width, src.height, out_w, out_h);
 +    const std::uint32_t params[8] = {src.dbx, src.dby, out_w, out_h, src.halved ? 1u : 0u, base, 0, show_alpha ? 1u : 0u};

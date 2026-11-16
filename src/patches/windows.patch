@@ -17,6 +17,156 @@ index 0000000..6b586b7
 +    register_generated_vu0();
 +    register_generated_iop();
 +}
+diff --git a/host/gpu_usage.cpp b/host/gpu_usage.cpp
+new file mode 100644
+index 0000000..d44c8f8
+--- /dev/null
++++ b/host/gpu_usage.cpp
+@@ -0,0 +1,121 @@
++#include "gpu_usage.hpp"
++
++#include <windows.h>
++#include <dxgi.h>
++#include <pdh.h>
++#include <pdhmsg.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cwchar>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace ps2::host {
++
++namespace {
++
++std::mutex g_mutex;
++GpuUsage g_usage;
++constexpr double kMb = 1024.0 * 1024.0;
++
++// A wildcard counter's instances and values (instances PDH could not read this time left out).
++std::vector<std::pair<std::wstring, double>> values(PDH_HCOUNTER counter) {
++    std::vector<std::pair<std::wstring, double>> out;
++    DWORD bytes = 0, count = 0;
++    if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &bytes, &count, nullptr) != static_cast<PDH_STATUS>(PDH_MORE_DATA)) return out;
++    std::vector<std::uint8_t> buffer(bytes);
++    auto *items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer.data());
++    if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &bytes, &count, items) != ERROR_SUCCESS) return out;
++    for (DWORD i = 0; i < count; ++i)
++        if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) out.emplace_back(items[i].szName, items[i].FmtValue.doubleValue);
++    return out;
++}
++
++// The card in an instance name ("luid_0x00000000_0x00013DA5"), or empty.
++std::wstring luid_of(const std::wstring &name) {
++    const auto at = name.find(L"luid_");
++    return at == std::wstring::npos ? std::wstring{} : name.substr(at, 26);
++}
++
++// That card's dedicated video memory, from DXGI (0 when no adapter has that LUID).
++double card_mb(const std::wstring &luid) {
++    unsigned long high = 0, low = 0;
++    if (std::swscanf(luid.c_str(), L"luid_0x%lx_0x%lx", &high, &low) != 2) return 0.0;
++    IDXGIFactory1 *factory = nullptr;
++    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)))) return 0.0;
++    double mb = 0.0;
++    IDXGIAdapter1 *adapter = nullptr;
++    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
++        DXGI_ADAPTER_DESC1 desc;
++        if (SUCCEEDED(adapter->GetDesc1(&desc)) && static_cast<unsigned long>(desc.AdapterLuid.HighPart) == high && desc.AdapterLuid.LowPart == low)
++            mb = static_cast<double>(desc.DedicatedVideoMemory) / kMb;
++        adapter->Release();
++    }
++    factory->Release();
++    return mb;
++}
++
++void sample() {
++    PDH_HQUERY query = nullptr;
++    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return;
++    PDH_HCOUNTER engines = nullptr, memory = nullptr, cards = nullptr;
++    // Every instance, filtered here by this process's id: a partial wildcard isn't accepted everywhere.
++    if (PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &engines) != ERROR_SUCCESS ||
++        PdhAddEnglishCounterW(query, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &memory) != ERROR_SUCCESS ||
++        PdhAddEnglishCounterW(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &cards) != ERROR_SUCCESS) {
++        PdhCloseQuery(query);
++        return;
++    }
++    const std::wstring mine = L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_";
++    const auto is_mine = [&](const std::wstring &name) { return name.compare(0, mine.size(), mine) == 0; };
++    std::map<std::wstring, double> sizes;  // card_mb by LUID
++    PdhCollectQueryData(query);            // utilization is a rate: the first value comes with the second sample
++    for (;;) {
++        Sleep(1000);
++        if (PdhCollectQueryData(query) != ERROR_SUCCESS) continue;
++        GpuUsage u;
++        // Engines ("pid_X_luid_..._phys_0_eng_3_engtype_3D"): each type's engines summed, then the busiest
++        // type, as Task Manager shows a process's GPU use.
++        std::map<std::wstring, double> types;
++        for (const auto &[name, v] : values(engines)) {
++            if (!is_mine(name)) continue;
++            const auto at = name.find(L"engtype_");
++            types[luid_of(name) + (at == std::wstring::npos ? L"" : name.substr(at))] += v;
++        }
++        for (const auto &[type, v] : types) u.busy = std::max(u.busy, v);
++        // Video memory: the game's, on the card it uses most; that card's use by every program, and its size.
++        std::wstring luid;
++        double most = -1.0;
++        for (const auto &[name, v] : values(memory)) {
++            if (!is_mine(name)) continue;
++            u.used_mb += v / kMb;
++            if (v > most) most = v, luid = luid_of(name);
++        }
++        for (const auto &[name, v] : values(cards))
++            if (!luid.empty() && luid_of(name) == luid) u.card_used_mb += v / kMb;
++        if (!luid.empty()) {
++            auto found = sizes.find(luid);
++            if (found == sizes.end()) found = sizes.emplace(luid, card_mb(luid)).first;
++            u.card_mb = found->second;
++        }
++        u.valid = true;
++        std::lock_guard lock(g_mutex);
++        g_usage = u;
++    }
++}
++
++}
++
++GpuUsage gpu_usage() {
++    static std::once_flag started;
++    std::call_once(started, [] { std::thread(sample).detach(); });
++    std::lock_guard lock(g_mutex);
++    return g_usage;
++}
++
++}
+diff --git a/host/gpu_usage.hpp b/host/gpu_usage.hpp
+new file mode 100644
+index 0000000..6788071
+--- /dev/null
++++ b/host/gpu_usage.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++
++namespace ps2::host {
++
++// The game's GPU use as Windows measures it (Task Manager's numbers: every API's work, the presentation and
++// the driver's included), sampled once a second on a thread of its own: the counters take milliseconds to read.
++struct GpuUsage {
++    bool valid = false;         // false until the first second is measured, and where Windows has no counters
++    double busy = 0.0;          // percent of the time the game's busiest GPU engine (3D, compute, copy...) worked
++    double used_mb = 0.0;       // the game's dedicated video memory
++    double card_used_mb = 0.0;  // every program's, on the same card
++    double card_mb = 0.0;       // the card's dedicated video memory (0: unknown)
++};
++
++GpuUsage gpu_usage();
++
++}
 diff --git a/host/main.cpp b/host/main.cpp
 index 2fdf426..434aff9 100644
 --- a/host/main.cpp
@@ -315,10 +465,10 @@ index 0000000..73d1c78
 +
 +}
 diff --git a/host/window.cpp b/host/window.cpp
-index 984d4d6..fc2eaed 100644
+index 984d4d6..10a1e9c 100644
 --- a/host/window.cpp
 +++ b/host/window.cpp
-@@ -1,11 +1,23 @@
+@@ -1,11 +1,25 @@
  #include "window.hpp"
  
 +#ifdef PS2_MENU
@@ -335,6 +485,8 @@ index 984d4d6..fc2eaed 100644
 +#define PSAPI_VERSION 2
 +#include <windows.h>
 +#include <psapi.h>
++
++#include "gpu_usage.hpp"
 +#else
  #include <sys/resource.h>
  #include <unistd.h>
@@ -342,7 +494,7 @@ index 984d4d6..fc2eaed 100644
  #ifdef __APPLE__
  #include <SDL_metal.h>
  #include <mach/mach.h>
-@@ -17,6 +29,8 @@
+@@ -17,6 +31,8 @@
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
@@ -351,7 +503,7 @@ index 984d4d6..fc2eaed 100644
  #include <thread>
  #include <vector>
  
-@@ -68,6 +82,136 @@ std::uint64_t g_last = 0;
+@@ -68,6 +84,136 @@ std::uint64_t g_last = 0;
  std::vector<std::uint32_t> g_pixels;
  bool g_gpu_present = false;
  
@@ -488,7 +640,7 @@ index 984d4d6..fc2eaed 100644
  bool create_renderer() {
      g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
      if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
-@@ -101,6 +245,13 @@ bool attach_gpu() {
+@@ -101,6 +247,13 @@ bool attach_gpu() {
      }
  #endif
      switch (info.subsystem) {
@@ -502,7 +654,7 @@ index 984d4d6..fc2eaed 100644
  #if defined(SDL_VIDEO_DRIVER_X11)
      case SDL_SYSWM_X11:
          target.kind = ps2::WindowTarget::X11;
-@@ -164,7 +315,14 @@ void poll_port(int port) {
+@@ -164,7 +317,14 @@ void poll_port(int port) {
      std::uint16_t pressed = 0;
      std::uint8_t l2 = 0xFF, r2 = 0xFF;
      std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
@@ -518,7 +670,7 @@ index 984d4d6..fc2eaed 100644
          const Uint8 *keys = SDL_GetKeyboardState(nullptr);
          for (const KeyBinding &b : kKeys)
              if (keys[b.key]) pressed |= b.button;
-@@ -204,10 +362,65 @@ void poll_port(int port) {
+@@ -204,10 +364,65 @@ void poll_port(int port) {
      ps2::set_pad_axis(3, ly, port);
  }
  
@@ -584,7 +736,7 @@ index 984d4d6..fc2eaed 100644
          if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
              const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
              SDL_SetWindowFullscreen(g_window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
-@@ -249,6 +462,9 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
+@@ -249,6 +464,9 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
  }
  
  void present() {
@@ -594,7 +746,7 @@ index 984d4d6..fc2eaed 100644
      if (g_gpu_present) {
          ps2::present_frame();
          return;
-@@ -269,28 +485,41 @@ struct PaceTimer {
+@@ -269,28 +487,41 @@ struct PaceTimer {
      }
  };
  
@@ -647,7 +799,7 @@ index 984d4d6..fc2eaed 100644
  }
  
  double resident_mb() {
-@@ -300,18 +529,25 @@ double resident_mb() {
+@@ -300,18 +531,57 @@ double resident_mb() {
      if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&task), &count) != KERN_SUCCESS) return 0.0;
      return static_cast<double>(task.resident_size) / (1024.0 * 1024.0);
  #endif
@@ -663,10 +815,42 @@ index 984d4d6..fc2eaed 100644
      }
      return static_cast<double>(resident) * static_cast<double>(sysconf(_SC_PAGESIZE)) / (1024.0 * 1024.0);
 +#endif
++}
++
++// The CPU time of each of the game's threads: the game's code and the PS2 hardware it drives (ee), the VU1
++// programs (vu), and this thread, which turns the game's drawing into GPU work and shows the pictures (draw).
++// Time a thread spends blocked (waiting for work, for the display's refresh) isn't CPU time, so this is what
++// each one really works.
++enum Worker { kEe, kVu, kDraw, kWorkers };
++#ifdef _WIN32
++HANDLE g_workers[kWorkers] = {};
++#endif
++
++void name_worker(Worker w) {
++#ifdef _WIN32
++    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_workers[w], THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
++#else
++    (void)w;
++#endif
++}
++
++// That thread's CPU seconds so far, or -1 when it isn't known (not started, not Windows).
++double worker_cpu_seconds(Worker w) {
++#ifdef _WIN32
++    FILETIME created, exited, kernel, user;
++    if (!g_workers[w] || !GetThreadTimes(g_workers[w], &created, &exited, &kernel, &user)) return -1.0;
++    const auto seconds = [](const FILETIME &t) { return static_cast<double>((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7; };
++    return seconds(kernel) + seconds(user);
++#else
++    (void)w;
++    return -1.0;
++#endif
  }
  
  void show_speed() {
 +    refresh_osd();
++    // Per thread: CPU seconds at the start of this second.
++    static double worker_start[kWorkers] = {-1.0, -1.0, -1.0};
      static std::uint64_t start = 0, frames = 0;
      static double cpu_start = 0.0, gpu_start = 0.0, emu_start = 0.0, vu_start = 0.0, gs_start = 0.0;
 -    static std::uint64_t interpreted_start = 0;
@@ -674,11 +858,12 @@ index 984d4d6..fc2eaed 100644
      const auto emu_idle = [] { return ps2::thread_waited_ms(0) + g_paced_ms.load(); };
      const std::uint64_t now = SDL_GetPerformanceCounter();
      if (!start) {
-@@ -322,8 +558,20 @@ void show_speed() {
+@@ -322,22 +592,90 @@ void show_speed() {
          vu_start = ps2::vu_thread_idle_ms();
          gs_start = ps2::thread_waited_ms(2);
          interpreted_start = ps2::vu1_interpreted_calls();
 +        pictures_start = ps2::pictures_between();
++        for (int w = 0; w < kWorkers; ++w) worker_start[w] = worker_cpu_seconds(static_cast<Worker>(w));
      }
      ++frames;
 +    // The shortest and longest wait between two shown frames: about 16.7 ms both when smooth.
@@ -695,10 +880,45 @@ index 984d4d6..fc2eaed 100644
      const double seconds = static_cast<double>(now - start) / static_cast<double>(SDL_GetPerformanceFrequency());
      if (seconds < 1.0) return;
      const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
-@@ -333,11 +581,40 @@ void show_speed() {
-     std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
-                   static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
-                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
+     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
+-    char title[256];
+     const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
+-    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
+-                  static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
+-                  (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
++    // CPU: the whole process, then each thread's share of one core where every thread's time is known (the
++    // rest, "other": sound, the GPU driver's threads); otherwise how long each thread waited, as before.
++    const double cpu_percent = (cpu - cpu_start) / seconds * 100.0;
++    double worker_now[kWorkers], worker_percent[kWorkers];
++    bool per_thread = true;
++    for (int w = 0; w < kWorkers; ++w) {
++        worker_now[w] = worker_cpu_seconds(static_cast<Worker>(w));
++        if (worker_now[w] < 0.0 || worker_start[w] < 0.0) per_thread = false;
++        worker_percent[w] = (worker_now[w] - worker_start[w]) / seconds * 100.0;
++    }
++    char cpu_text[128];
++    if (per_thread)
++        std::snprintf(cpu_text, sizeof cpu_text, "CPU   %.0f%%   ee %.0f%%  vu %.0f%%  draw %.0f%%  other %.0f%%", cpu_percent, worker_percent[kEe], worker_percent[kVu],
++                      worker_percent[kDraw], std::max(0.0, cpu_percent - worker_percent[kEe] - worker_percent[kVu] - worker_percent[kDraw]));
++    else
++        std::snprintf(cpu_text, sizeof cpu_text, "CPU   %.0f%%   idle ee %.0f%%  vu %.0f%%  draw %.0f%%", cpu_percent, (emu - emu_start) / (seconds * 10.0),
++                      (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0));
++    // GPU: Windows' measure of the game's GPU work and video memory; elsewhere the old estimate of the GS
++    // emulation's passes (0 with the native renderer, which it doesn't time).
++    char gpu_text[128];
++#ifdef _WIN32
++    const ps2::host::GpuUsage usage = ps2::host::gpu_usage();
++    if (!usage.valid) std::snprintf(gpu_text, sizeof gpu_text, "GPU   measuring");
++    else if (usage.card_mb > 0.0)
++        std::snprintf(gpu_text, sizeof gpu_text, "GPU   %.0f%%   VRAM %.1f GB   card %.1f / %.1f GB", usage.busy, usage.used_mb / 1024.0, usage.card_used_mb / 1024.0,
++                      usage.card_mb / 1024.0);
++    else std::snprintf(gpu_text, sizeof gpu_text, "GPU   %.0f%%   VRAM %.1f GB", usage.busy, usage.used_mb / 1024.0);
++#else
++    std::snprintf(gpu_text, sizeof gpu_text, "GPU   %.0f%%", (gpu - gpu_start) / (seconds * 10.0));
++#endif
++    char title[384];
++    std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  %s  %s  RAM %.0f MB  audio %.0f ms", static_cast<double>(frames) / seconds, cpu_text, gpu_text,
++                  resident_mb(), queued);
 +    {
 +        const std::size_t used = std::strlen(title);
 +        std::snprintf(title + used, sizeof title - used, "  frame %.1f-%.1f ms, %d late", gap_min, gap_max, late);
@@ -720,11 +940,8 @@ index 984d4d6..fc2eaed 100644
 +    gap_min = 1e9;
 +    gap_max = 0.0;
 +    late = 0;
-+    std::snprintf(line, sizeof line, "CPU   %.0f%%   GPU %.0f%%", (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0));
-+    g_stats_lines.push_back({line, 0xFFFFFF});
-+    std::snprintf(line, sizeof line, "Idle  emu %.0f%%  vu %.0f%%  gs %.0f%%", (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0),
-+                  (gs - gs_start) / (seconds * 10.0));
-+    g_stats_lines.push_back({line, 0xFFFFFF});
++    g_stats_lines.push_back({cpu_text, 0xFFFFFF});
++    g_stats_lines.push_back({gpu_text, 0xFFFFFF});
 +    std::snprintf(line, sizeof line, "RAM   %.0f MB   audio %.0f ms", resident_mb(), queued);
 +    g_stats_lines.push_back({line, 0xFFFFFF});
 +    if (interpreted > interpreted_start) {
@@ -736,7 +953,15 @@ index 984d4d6..fc2eaed 100644
      start = now;
      frames = 0;
      emu_start = emu;
-@@ -401,6 +678,10 @@ int run_window(const std::function<int()> &emulate) {
+@@ -346,6 +684,7 @@ void show_speed() {
+     interpreted_start = interpreted;
+     cpu_start = cpu;
+     gpu_start = gpu;
++    for (int w = 0; w < kWorkers; ++w) worker_start[w] = worker_now[w];
+ }
+ 
+ void on_vblank() {
+@@ -401,6 +740,10 @@ int run_window(const std::function<int()> &emulate) {
      std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
      if (!g_gpu_present && !create_renderer()) return 1;
      const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
@@ -747,7 +972,25 @@ index 984d4d6..fc2eaed 100644
      if (!threads) {
          ps2::g_options.on_vblank = on_vblank;
          return emulate();
-@@ -422,9 +703,32 @@ int run_window(const std::function<int()> &emulate) {
+@@ -410,21 +753,49 @@ int run_window(const std::function<int()> &emulate) {
+         pace();
+     };
+     ps2::start_render_thread();
++    name_worker(kDraw);
+     if (!std::getenv("PS2_NO_VU_THREAD")) {
+         ps2::start_vu_thread();
+-        std::thread(ps2::run_vu_thread).detach();
++        std::thread([] {
++            name_worker(kVu);
++            ps2::run_vu_thread();
++        }).detach();
+     }
+     std::atomic<bool> done{false};
+     int result = 0;
+     std::thread emulation([&] {
++        name_worker(kEe);
+         result = emulate();
+         done.store(true);
          ps2::wake_render_thread();
      });
      const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
